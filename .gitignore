@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.log
+*.zip
+AZVA_Fish_It.json
+.DS_Store
+Thumbs.db
+work/
