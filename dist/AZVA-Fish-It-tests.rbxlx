@@ -1,0 +1,2577 @@
+<?xml version="1.0" encoding="utf-8"?><roblox version="4"><External>null</External><External>nil</External><Item class="Workspace" referent="RBX74"><Properties><string name="Name">Workspace</string></Properties></Item><Item class="StarterPlayer" referent="RBX75"><Properties><string name="Name">StarterPlayer</string></Properties><Item class="StarterPlayerScripts" referent="RBX73"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="Folder" referent="RBX67"><Properties><string name="Name">src</string></Properties><Item class="Folder" referent="RBX8"><Properties><string name="Name">core</string></Properties><Item class="ModuleScript" referent="RBX1"><Properties><string name="Name">Bootstrap</string><ProtectedString name="Source">--!nonstrict
+local Bootstrap={}
+function Bootstrap.start(load)
+    local runtime=load(&quot;services/RuntimeCapabilities&quot;).detect()
+    assert(runtime.capabilities.UI==&quot;Available&quot;,&quot;AZVA requires a local Roblox client with PlayerGui&quot;)
+    local bus=load(&quot;core/EventBus&quot;).new()
+    local scopeFactory=load(&quot;core/CleanupManager&quot;)
+    local scope=scopeFactory.new()
+    local logger=load(&quot;core/Logger&quot;).new(bus)
+    local config=load(&quot;services/ConfigService&quot;).new(runtime.services.HttpService,load(&quot;data/DefaultConfig&quot;),bus)
+    local state=load(&quot;core/StateManager&quot;).new(bus)
+    local manager=load(&quot;core/ModuleManager&quot;).new(scopeFactory,logger)
+    local notify=load(&quot;services/NotificationService&quot;).new(config,bus)
+    local storage=load(&quot;services/StorageService&quot;).new(runtime,config,logger)
+    local data=load(&quot;services/DataService&quot;).new(state,bus,logger)
+    local c={runtime=runtime,bus=bus,logger=logger,config=config,state=state,manager=manager,notify=notify,
+        storage=storage,data=data,started=os.clock(),gameStatus=load(&quot;services/GameDetector&quot;).detect()}
+    c.library=load(&quot;services/LibraryService&quot;).new(config)
+    c.waypoints=load(&quot;services/WaypointService&quot;).new(config,runtime,state)
+    c.presets=load(&quot;data/FishingPresets&quot;)
+    c.actions=load(&quot;services/ActionService&quot;).new(bus,logger)
+    c.salePlanner=load(&quot;services/SalePlanner&quot;)
+    local Base=load(&quot;core/ModuleBase&quot;)
+    for _,id in ipairs({&quot;FishingMonitor&quot;,&quot;EventMonitor&quot;,&quot;PerformanceMonitor&quot;,&quot;CameraController&quot;,&quot;WebhookManager&quot;,&quot;FishingControl&quot;,&quot;GameAutomation&quot;,&quot;AutoSell&quot;,&quot;ShopMonitor&quot;,&quot;AutoBuy&quot;}) do
+        manager:Register(load(&quot;modules/&quot;..id)(Base),c)
+    end
+    storage:Load()
+    logger.debug=config.data.performance.debug
+    local window
+    local monitored
+    local destroyed=false
+    c.navigate=function(page) if window then window:Navigate(page) end end
+    c.refresh=function() if window then window:Refresh() end end
+    c.modal=function(...) if window then window:Modal(...) end end
+    c.edit=function(...) if window then window:Edit(...) end end
+    c.console=function() if window then window:Console() end end
+    c.confirm=function(title,message,fn)
+        if window then window:Modal(title,message,{{text=&quot;Confirm&quot;,run=fn,primary=true}}) end
+    end
+    c.runOfficial=function(name,payload,label)
+        if not c.actions:Has(name) then notify:Show(&quot;Official action unavailable&quot;,&quot;warning&quot;); return end
+        c.confirm(label,&quot;Confirm this game action?&quot;,function()
+            local ok,err=c.actions:Run(name,payload,function(passed)
+                notify:Show(passed and (label..&quot; completed&quot;) or (label..&quot; failed&quot;),passed and &quot;success&quot; or &quot;warning&quot;)
+            end)
+            if not ok then notify:Show(err,&quot;warning&quot;) end
+        end)
+    end
+    c.setWebhook=function(enabled)
+        if enabled and (runtime.capabilities.HTTP~=&quot;Available&quot; or config.data.webhook.url==&quot;&quot;) then
+            notify:Show(&quot;A valid endpoint and HTTP support are required&quot;,&quot;warning&quot;)
+            if window then window:Refresh() end
+            return false
+        end
+        config:Set(&quot;webhook.enabled&quot;,enabled)
+        config:Set(&quot;notifications.webhookAlerts&quot;,enabled)
+        if enabled then manager:Start(&quot;WebhookManager&quot;) else manager:Stop(&quot;WebhookManager&quot;) end
+        if window then window:Refresh() end
+        return true
+    end
+    c.stopAll=function()
+        manager:StopAll()
+        if window and window.closeModal then window.closeModal(); window.closeModal=nil end
+        data.paused=true
+        state:Change(&quot;activeEvents&quot;,{})
+        state:Change(&quot;activity&quot;,&quot;Unknown&quot;)
+        state:Change(&quot;activityAt&quot;,nil)
+        logger:Write(&quot;INFO&quot;,&quot;Hub&quot;,&quot;All modules stopped&quot;)
+        notify:Show(&quot;All modules stopped&quot;,&quot;success&quot;)
+        if window then window:Refresh() end
+    end
+    c.reload=function()
+        if destroyed then return end
+        if window then window:Destroy(); window=nil end
+        window=load(&quot;ui/MainWindow&quot;).new(c,load,scopeFactory)
+        logger:Write(&quot;INFO&quot;,&quot;UI&quot;,&quot;Interface loaded&quot;)
+    end
+    c.applyConfig=function()
+        local desired=table.clone(config.data.modules)
+        local webhook=config.data.webhook.enabled
+        manager:StopAll()
+        data.paused=false
+        for name,key in pairs(monitored) do
+            config:Set(&quot;modules.&quot;..key,desired[key])
+            if desired[key] then manager:Start(name) end
+        end
+        if webhook and config.data.webhook.url~=&quot;&quot; and runtime.capabilities.HTTP==&quot;Available&quot; then
+            manager:Start(&quot;WebhookManager&quot;)
+        else
+            config:Set(&quot;webhook.enabled&quot;,false)
+            config:Set(&quot;notifications.webhookAlerts&quot;,false)
+        end
+        c.reload()
+    end
+    c.destroy=function()
+        if destroyed then return end
+        destroyed=true
+        if manager.modules.WebhookManager.Enabled then
+            task.spawn(function() pcall(function() manager.modules.WebhookManager:Session(true) end) end)
+        end
+        manager:Destroy()
+        c.actions:Destroy()
+        scope:Clean()
+        if window then window:Destroy(); window=nil end
+        bus:Destroy()
+    end
+    scope:Add(bus:On(&quot;config&quot;,function() logger.debug=config.data.performance.debug end))
+    scope:Add(bus:On(&quot;actionsChanging&quot;,function()
+        for _,name in ipairs({&quot;FishingControl&quot;,&quot;GameAutomation&quot;,&quot;AutoSell&quot;,&quot;AutoBuy&quot;}) do manager:Stop(name) end
+    end))
+    scope:Add(bus:On(&quot;actions&quot;,function() if window then window:Refresh() end end))
+    monitored={FishingMonitor=&quot;fishingMonitor&quot;,EventMonitor=&quot;eventMonitor&quot;,PerformanceMonitor=&quot;performanceMonitor&quot;,ShopMonitor=&quot;shopMonitor&quot;}
+    scope:Add(bus:On(&quot;state&quot;,function(key)
+        if key==&quot;rarityOrder&quot; then manager:Stop(&quot;AutoSell&quot;) end
+        if key==&quot;rarityOrder&quot; and window and (window.page==&quot;Shop&quot; or window.page==&quot;Fish Filter&quot;) then window:Refresh() end
+        if key==&quot;locations&quot; and window and window.page==&quot;Teleport&quot; then window:Refresh() end
+    end))
+    scope:Add(bus:On(&quot;module&quot;,function(name,enabled)
+        local key=monitored[name]
+        if key and enabled then data.paused=false end
+        if key and config.data.modules[key]~=enabled then config:Set(&quot;modules.&quot;..key,enabled) end
+    end))
+    scope:Add(bus:On(&quot;log&quot;,function(entry)
+        if entry.level==&quot;ERROR&quot; and config.data.notifications.errorAlerts then notify:Show(&quot;Error in &quot;..entry.source,&quot;error&quot;) end
+    end))
+    local bridge=Instance.new(&quot;BindableFunction&quot;)
+    bridge.Name=&quot;AZVA_Fish_It_Bridge&quot;
+    bridge.OnInvoke=function(kind,payload)
+        if destroyed then return false,&quot;Hub closed&quot; end
+        if kind==&quot;registerActions&quot; then return c.actions:Register(payload) end
+        return data:Observe(kind,payload)
+    end
+    bridge.Parent=runtime.player:WaitForChild(&quot;PlayerGui&quot;)
+    scope:Add(function() bridge.OnInvoke=nil; bridge:Destroy() end)
+    load(&quot;services/InputService&quot;).bind(runtime.services.UserInputService,config,scope,{
+        toggleUI=function() if window then window:SetVisible(not window.visible) end end,
+        emergencyClose=function() c.destroy() end,
+        dashboard=function() c.navigate(&quot;Dashboard&quot;) end,
+        stopAll=function() c.stopAll() end,
+    })
+    c.reload()
+    for name,key in pairs(monitored) do
+        if config.data.modules[key] then manager:Start(name) end
+    end
+    if config.data.webhook.enabled and config.data.webhook.url~=&quot;&quot; and runtime.capabilities.HTTP==&quot;Available&quot; then
+        manager:Start(&quot;WebhookManager&quot;)
+        task.spawn(function() if not destroyed then pcall(function() manager.modules.WebhookManager:Session(false) end) end end)
+    elseif config.data.webhook.enabled then
+        config:Set(&quot;webhook.enabled&quot;,false)
+        config:Set(&quot;notifications.webhookAlerts&quot;,false)
+        logger:Write(&quot;WARNING&quot;,&quot;Webhook&quot;,&quot;Delivery unavailable without an endpoint and HTTP support&quot;)
+    end
+    logger:Write(&quot;INFO&quot;,&quot;Hub&quot;,&quot;Session started&quot;)
+    local alive=true
+    scope:Add(function() alive=false end)
+    local ticker=task.spawn(function()
+        while alive do
+            task.wait(1)
+            if alive and window then window:Tick() end
+        end
+    end)
+    scope:Add(function()
+        if ticker and ticker~=coroutine.running() then task.cancel(ticker) end
+    end)
+    local app={}
+    function app:Observe(kind,payload)
+        if destroyed then return false,&quot;Hub closed&quot; end
+        local ok,err=data:Observe(kind,payload)
+        if not ok then logger:Write(&quot;WARNING&quot;,&quot;Adapter&quot;,&quot;Observation rejected&quot;) end
+        return ok,err
+    end
+    function app:RegisterActions(providers)
+        if destroyed then return false,&quot;Hub closed&quot; end
+        return c.actions:Register(providers)
+    end
+    function app:StopAll() if not destroyed then c.stopAll() end end
+    function app:Navigate(page)
+        if destroyed then return false end
+        for _,name in ipairs(load(&quot;ui/Sidebar&quot;).pages) do
+            if page==name then c.navigate(page); return true end
+        end
+        return false
+    end
+    function app:SetVisible(visible) if window then window:SetVisible(visible) end end
+    function app:GetDiagnostics()
+        return {pageRendered=window and window.lastRenderOK or false,errors=logger.errors,activeModules=manager:Count()}
+    end
+    function app:Destroy() c.destroy() end
+    return app
+end
+return Bootstrap
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX2"><Properties><string name="Name">CleanupManager</string><ProtectedString name="Source">--!strict
+local Scope = {}
+Scope.__index = Scope
+function Scope.new(): any
+    return setmetatable({ items = {}, closed = false }, Scope)
+end
+function Scope:Add(item: any): any
+    if self.closed then
+        if typeof(item) == &quot;RBXScriptConnection&quot; then item:Disconnect() elseif type(item) == &quot;function&quot; then item() end
+    else
+        table.insert(self.items, item)
+    end
+    return item
+end
+function Scope:Clean()
+    if self.closed then return end
+    self.closed = true
+    for i = #self.items, 1, -1 do
+        local item = self.items[i]
+        local ok, err = pcall(function()
+            if typeof(item) == &quot;RBXScriptConnection&quot; then item:Disconnect()
+            elseif type(item) == &quot;function&quot; then item() end
+        end)
+        if not ok then warn(&quot;AZVA cleanup: &quot; .. tostring(err)) end
+    end
+    table.clear(self.items)
+end
+return Scope
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX3"><Properties><string name="Name">EventBus</string><ProtectedString name="Source">--!strict
+local Bus = {}
+Bus.__index = Bus
+function Bus.new(): any
+    return setmetatable({ listeners = {}, nextId = 0 }, Bus)
+end
+function Bus:On(topic: string, callback: (...any) -&gt; ()): () -&gt; ()
+    self.nextId += 1
+    local id = self.nextId
+    local list = self.listeners[topic] or {}
+    self.listeners[topic] = list
+    list[id] = callback
+    return function() list[id] = nil end
+end
+function Bus:Emit(topic: string, ...: any)
+    local list = self.listeners[topic]
+    if not list then return end
+    local snapshot = table.clone(list)
+    for id, callback in pairs(snapshot) do
+        if list[id] then
+            local ok, err = pcall(callback, ...)
+            if not ok then warn(&quot;AZVA event: &quot; .. tostring(err)) end
+        end
+    end
+end
+function Bus:Destroy() table.clear(self.listeners) end
+return Bus
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX4"><Properties><string name="Name">Logger</string><ProtectedString name="Source">--!strict
+local Logger = {}
+Logger.__index = Logger
+function Logger.new(bus: any): any
+    return setmetatable({ entries = {}, errors = 0, bus = bus, debug = false }, Logger)
+end
+function Logger:Write(level: string, source: string, message: string)
+    if level == &quot;DEBUG&quot; and not self.debug then return end
+    if level == &quot;ERROR&quot; then self.errors += 1 end
+    local entry = { time = os.time(), level = level, source = source, message = message }
+    table.insert(self.entries, 1, entry)
+    if #self.entries &gt; 150 then table.remove(self.entries) end
+    self.bus:Emit(&quot;log&quot;, entry)
+end
+function Logger:Clear() table.clear(self.entries) end
+return Logger
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX5"><Properties><string name="Name">ModuleBase</string><ProtectedString name="Source">--!strict
+local Base = {}
+Base.__index = Base
+function Base.new(name: string): any
+    return setmetatable({ Name = name, Enabled = false, Context = nil, Scope = nil }, Base)
+end
+function Base:Init(context: any) self.Context = context end
+function Base:Start() end
+function Base:Stop() end
+function Base:Destroy() self:Stop(); self.Context = nil end
+function Base:GetStatus(): boolean return self.Enabled end
+return Base
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX6"><Properties><string name="Name">ModuleManager</string><ProtectedString name="Source">--!strict
+local Manager = {}
+Manager.__index = Manager
+function Manager.new(scopeFactory: any, logger: any): any
+    return setmetatable({ modules = {}, order = {}, scopeFactory = scopeFactory, logger = logger }, Manager)
+end
+function Manager:Register(module: any, context: any)
+    assert(not self.modules[module.Name], &quot;Duplicate module&quot;)
+    self.modules[module.Name] = module
+    table.insert(self.order, module.Name)
+    module.Enabled = false
+    local ok, err = pcall(function() module:Init(context) end)
+    if not ok then self.logger:Write(&quot;ERROR&quot;, module.Name, &quot;Initialization failed: &quot; .. tostring(err)) end
+end
+function Manager:Start(name: string): boolean
+    local m = self.modules[name]
+    if not m or m.Enabled then return false end
+    m.Scope = self.scopeFactory.new()
+    m.Enabled = true
+    local ok, err = pcall(function() m:Start() end)
+    if not ok then
+        m.Enabled = false
+        m.Scope:Clean()
+        self.logger:Write(&quot;ERROR&quot;, name, &quot;Start failed: &quot; .. tostring(err))
+        return false
+    end
+    if not m.Enabled then return false end
+    self.logger:Write(&quot;SUCCESS&quot;, name, &quot;Module started&quot;)
+    self.logger.bus:Emit(&quot;module&quot;,name,true)
+    return true
+end
+function Manager:Stop(name: string): boolean
+    local m = self.modules[name]
+    if not m or not m.Enabled then return false end
+    m.Enabled = false
+    local ok, err = pcall(function() m:Stop() end)
+    if m.Scope then m.Scope:Clean(); m.Scope = nil end
+    if not ok then self.logger:Write(&quot;ERROR&quot;, name, &quot;Stop failed: &quot; .. tostring(err)) end
+    self.logger:Write(&quot;INFO&quot;, name, &quot;Module stopped&quot;)
+    self.logger.bus:Emit(&quot;module&quot;,name,false)
+    return true
+end
+function Manager:StopAll()
+    for i = #self.order, 1, -1 do self:Stop(self.order[i]) end
+end
+function Manager:Count(): number
+    local n = 0
+    for _, m in pairs(self.modules) do if m.Enabled then n += 1 end end
+    return n
+end
+function Manager:Destroy()
+    self:StopAll()
+    for _, name in ipairs(self.order) do
+        local ok = pcall(function() self.modules[name]:Destroy() end)
+        if not ok then self.logger:Write(&quot;ERROR&quot;, name, &quot;Destroy failed&quot;) end
+    end
+end
+return Manager
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX7"><Properties><string name="Name">StateManager</string><ProtectedString name="Source">--!strict
+local State = {}
+State.__index = State
+function State.new(bus: any): any
+    return setmetatable({ bus = bus, data = { catches = {}, events = {}, activeEvents = {}, inventory = {}, catalog = {}, fishCatalog = {}, rarityOrder = {}, collectionSeen = {}, sizeRanges = {}, locations = {}, priceHistory = {}, locationHistory = {}, activity = &quot;Unknown&quot;, activityAt = nil, inventoryHistory = {}, purchases = {} } }, State)
+end
+function State:Change(key: string, value: any)
+    self.data[key] = value
+    self.bus:Emit(&quot;state&quot;, key, value)
+end
+function State:Prepend(key: string, value: any, limit: number?)
+    local list = self.data[key]
+    table.insert(list, 1, value)
+    if #list &gt; (limit or 200) then table.remove(list) end
+    self.bus:Emit(&quot;state&quot;, key, list)
+end
+return State
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX12"><Properties><string name="Name">data</string></Properties><Item class="ModuleScript" referent="RBX9"><Properties><string name="Name">DefaultConfig</string><ProtectedString name="Source">--!strict
+return {
+    version = &quot;1.1.0&quot;, theme = &quot;Purple&quot;, language = &quot;en&quot;,
+    ui = { scale = 1, sidebarCollapsed = false, animations = true, compact = false, transparency = 0.03, notificationPosition = &quot;BottomRight&quot;, defaultPage = &quot;Dashboard&quot;, startup = true },
+    keybinds = { toggleUI = &quot;RightShift&quot;, emergencyClose = &quot;End&quot;, dashboard = &quot;F4&quot;, stopAll = &quot;F8&quot; },
+    notifications = { enabled = true, eventAlerts = true, errorAlerts = true, sound = false, webhookAlerts = false, cooldown = 30 },
+    performance = { updateInterval = 2, monitorInterval = 5, debug = false },
+    modules = { fishingMonitor = false, eventMonitor = true, performanceMonitor = true, shopMonitor = true },
+    fishing = { preset = &quot;Default&quot;, timeout = 60, notify = true, autoStop = false },
+    events = { pirateChest = true, lochNess = true, totem = true, weather = true, special = true },
+    reminders = { enabled = true, seconds = 30 },
+    automation = { spawnTotem = false, claimChest = false, lochNess = false, totemInterval = 300 },
+    sell = { selected = {}, protectRarity = &quot;Rare&quot; },
+    buy = { selected = {}, budget = 0 },
+    shopAlerts = { price = true, availability = true },
+    filter = { name = &quot;&quot;, rarity = &quot;&quot;, mutation = &quot;&quot;, minSize = 0, collection = &quot;&quot;, favoritesOnly = false },
+    camera = { speed = 24, sensitivity = 0.2, fov = 70 },
+    webhook = { enabled = false, url = &quot;&quot;, categories = { session = false, event = true, activity = false, error = true, warning = false, config = false } },
+    favorites = {}, waypoints = {},
+}
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX10"><Properties><string name="Name">FishingPresets</string><ProtectedString name="Source">--!strict
+return {
+    Default = { timeout = 60, interval = 5 },
+    Casual = { timeout = 120, interval = 10 },
+    Performance = { timeout = 45, interval = 2 },
+}
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX11"><Properties><string name="Name">Translations</string><ProtectedString name="Source">--!strict
+return {
+    id = {
+        Dashboard=&quot;Dasbor&quot;, Fishing=&quot;Memancing&quot;, [&quot;Fish Filter&quot;]=&quot;Filter Ikan&quot;, Events=&quot;Acara&quot;,
+        Teleport=&quot;Lokasi&quot;, Shop=&quot;Toko&quot;, Visual=&quot;Visual&quot;, Webhook=&quot;Webhook&quot;, Settings=&quot;Pengaturan&quot;,
+        Search=&quot;Cari&quot;, Close=&quot;Tutup&quot;, Cancel=&quot;Batal&quot;, Apply=&quot;Terapkan&quot;, Done=&quot;Selesai&quot;,
+        [&quot;Session overview&quot;]=&quot;Ringkasan sesi&quot;, [&quot;Quick actions&quot;]=&quot;Aksi cepat&quot;,
+        [&quot;System status&quot;]=&quot;Status sistem&quot;, [&quot;Recent activity&quot;]=&quot;Aktivitas terbaru&quot;,
+        Runtime=&quot;Runtime&quot;, Game=&quot;Game&quot;, Session=&quot;Sesi&quot;, [&quot;Active modules&quot;]=&quot;Modul aktif&quot;,
+        [&quot;Catch events&quot;]=&quot;Hasil tangkapan&quot;, [&quot;Detected events&quot;]=&quot;Acara terdeteksi&quot;,
+        [&quot;Stop all&quot;]=&quot;Hentikan semua&quot;, [&quot;Reload UI&quot;]=&quot;Muat ulang UI&quot;, [&quot;Clear log&quot;]=&quot;Hapus log&quot;,
+        [&quot;Fishing monitor&quot;]=&quot;Pemantau memancing&quot;, [&quot;Monitoring preset&quot;]=&quot;Preset pemantauan&quot;,
+        [&quot;Activity history&quot;]=&quot;Riwayat aktivitas&quot;, [&quot;Filter settings&quot;]=&quot;Pengaturan filter&quot;,
+        [&quot;Name contains&quot;]=&quot;Nama mengandung&quot;, Rarity=&quot;Kelangkaan&quot;, Mutation=&quot;Mutasi&quot;,
+        Collection=&quot;Koleksi&quot;, [&quot;Minimum size&quot;]=&quot;Ukuran minimum&quot;, [&quot;Favorites only&quot;]=&quot;Favorit saja&quot;,
+        [&quot;Catch history&quot;]=&quot;Riwayat tangkapan&quot;, Favorites=&quot;Favorit&quot;, [&quot;Add favorite&quot;]=&quot;Tambah favorit&quot;,
+        Remove=&quot;Hapus&quot;, [&quot;Sort A–Z&quot;]=&quot;Urut A–Z&quot;, [&quot;Event monitor&quot;]=&quot;Pemantau acara&quot;,
+        [&quot;Event notifications&quot;]=&quot;Notifikasi acara&quot;, [&quot;Alert cooldown (s)&quot;]=&quot;Jeda notifikasi (d)&quot;,
+        [&quot;Event history&quot;]=&quot;Riwayat acara&quot;, [&quot;Current position&quot;]=&quot;Posisi saat ini&quot;,
+        [&quot;Save position&quot;]=&quot;Simpan posisi&quot;, [&quot;Saved waypoints&quot;]=&quot;Titik tersimpan&quot;,
+        Rename=&quot;Ganti nama&quot;, Delete=&quot;Hapus&quot;, [&quot;Location history&quot;]=&quot;Riwayat lokasi&quot;,
+        Inventory=&quot;Inventaris&quot;, [&quot;Merchant catalog&quot;]=&quot;Katalog pedagang&quot;, [&quot;Inventory history&quot;]=&quot;Riwayat inventaris&quot;,
+        Camera=&quot;Kamera&quot;, [&quot;Movement speed&quot;]=&quot;Kecepatan gerak&quot;, Sensitivity=&quot;Sensitivitas&quot;,
+        [&quot;Field of view&quot;]=&quot;Sudut pandang&quot;, [&quot;Reset camera&quot;]=&quot;Atur ulang kamera&quot;,
+        Performance=&quot;Performa&quot;, [&quot;Interface appearance&quot;]=&quot;Tampilan antarmuka&quot;,
+        [&quot;UI scale&quot;]=&quot;Skala UI&quot;, Animations=&quot;Animasi&quot;, Endpoint=&quot;Endpoint&quot;,
+        [&quot;Save endpoint&quot;]=&quot;Simpan endpoint&quot;, Clear=&quot;Hapus&quot;, [&quot;Send test&quot;]=&quot;Kirim tes&quot;,
+        [&quot;Notification categories&quot;]=&quot;Kategori notifikasi&quot;, [&quot;Enable webhook delivery&quot;]=&quot;Aktifkan webhook&quot;,
+        General=&quot;Umum&quot;, Theme=&quot;Tema&quot;, Language=&quot;Bahasa&quot;, [&quot;Default page&quot;]=&quot;Halaman awal&quot;,
+        [&quot;Open on startup&quot;]=&quot;Buka saat mulai&quot;, Interface=&quot;Antarmuka&quot;, [&quot;Window transparency&quot;]=&quot;Transparansi jendela&quot;,
+        [&quot;Collapsed sidebar&quot;]=&quot;Bilah samping ringkas&quot;, [&quot;Compact spacing&quot;]=&quot;Jarak ringkas&quot;,
+        [&quot;Notification position&quot;]=&quot;Posisi notifikasi&quot;, Keybinds=&quot;Tombol pintas&quot;,
+        [&quot;Toggle UI&quot;]=&quot;Buka/tutup UI&quot;, [&quot;Emergency close&quot;]=&quot;Tutup darurat&quot;,
+        [&quot;Quick dashboard&quot;]=&quot;Dasbor cepat&quot;, [&quot;Stop all modules&quot;]=&quot;Hentikan semua modul&quot;,
+        Notifications=&quot;Notifikasi&quot;, [&quot;Enable notifications&quot;]=&quot;Aktifkan notifikasi&quot;,
+        [&quot;Notification sound&quot;]=&quot;Suara notifikasi&quot;, [&quot;Error alerts&quot;]=&quot;Peringatan galat&quot;,
+        [&quot;Webhook alerts&quot;]=&quot;Peringatan webhook&quot;, [&quot;Update interval (s)&quot;]=&quot;Interval pembaruan (d)&quot;,
+        [&quot;Monitoring frequency (s)&quot;]=&quot;Frekuensi pemantauan (d)&quot;, [&quot;Debug logging&quot;]=&quot;Log debug&quot;,
+        Configuration=&quot;Konfigurasi&quot;, Save=&quot;Simpan&quot;, Load=&quot;Muat&quot;, Reset=&quot;Atur ulang&quot;,
+        Export=&quot;Ekspor&quot;, Import=&quot;Impor&quot;, Emergency=&quot;Darurat&quot;, Confirm=&quot;Konfirmasi&quot;,
+        Preset=&quot;Preset&quot;, [&quot;Stuck timeout (s)&quot;]=&quot;Batas macet (d)&quot;, [&quot;Detection interval (s)&quot;]=&quot;Interval deteksi (d)&quot;,
+        [&quot;Notify when activity is unchanged&quot;]=&quot;Beri tahu saat aktivitas tidak berubah&quot;,
+        [&quot;Stop monitor when stuck&quot;]=&quot;Hentikan pemantau saat macet&quot;,
+        FishingMonitor=&quot;Pemantau memancing&quot;, EventMonitor=&quot;Pemantau acara&quot;,
+        CameraController=&quot;Kontrol kamera&quot;, PerformanceMonitor=&quot;Pemantau performa&quot;,
+    }
+}
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX23"><Properties><string name="Name">modules</string></Properties><Item class="ModuleScript" referent="RBX13"><Properties><string name="Name">AutoBuy</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m=Base.new(&quot;AutoBuy&quot;)
+    function m:Start()
+        local c=self.Context
+        local cfg=c.config.data.buy
+        assert(c.actions:Has(&quot;purchase&quot;),&quot;Official purchase unavailable&quot;)
+        assert(not c.actions.busy.purchase,&quot;Purchase already running&quot;)
+        assert(#cfg.selected&gt;0 and cfg.budget&gt;0,&quot;Select items and a session budget&quot;)
+        local selected=table.clone(cfg.selected)
+        local budget=cfg.budget
+        local attempted={}
+        self.spent=0
+        self.pending=false
+        self.runId=(self.runId or 0)+1
+        local runId=self.runId
+        local function unchanged()
+            return c.config.data.buy.budget==budget and table.concat(c.config.data.buy.selected,&quot;|&quot;)==table.concat(selected,&quot;|&quot;)
+        end
+        local function process()
+            if not self.Enabled or self.pending then return end
+            if not unchanged() then
+                c.manager:Stop(self.Name)
+                c.notify:Show(&quot;Purchase policy changed; auto buy stopped&quot;,&quot;warning&quot;)
+                return
+            end
+            for _,name in ipairs(selected) do
+                if not attempted[name] then
+                    for _,item in ipairs(c.state.data.catalog) do
+                        local category=string.lower(item.category or &quot;&quot;)
+                        if item.name==name and item.available==true and item.currency==&quot;Game&quot; and item.price
+                            and (string.find(category,&quot;weather&quot;,1,true) or string.find(category,&quot;charm&quot;,1,true))
+                            and self.spent+item.price&lt;=budget then
+                            attempted[name]=true
+                            self.pending=true
+                            local price=item.price
+                            local ok,err=c.actions:Run(&quot;purchase&quot;,{name=name,expectedPrice=price,expectedCurrency=&quot;Game&quot;},function(passed)
+                                if self.runId~=runId then return end
+                                self.pending=false
+                                if passed then self.spent+=price end
+                                if self.Enabled then process() end
+                            end)
+                            if not ok then self.pending=false; c.notify:Show(err,&quot;warning&quot;) end
+                            return
+                        end
+                    end
+                end
+            end
+        end
+        self.Scope:Add(c.bus:On(&quot;state&quot;,function(key) if key==&quot;catalog&quot; then process() end end))
+    end
+    return m
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX14"><Properties><string name="Name">AutoSell</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m=Base.new(&quot;AutoSell&quot;)
+    function m:Plan()
+        local c=self.Context
+        return c.salePlanner.plan(c.state.data.inventory,c.config.data.sell.selected,c.config.data.favorites,c.config.data.sell.protectRarity,c.state.data.rarityOrder)
+    end
+    function m:Start()
+        local c=self.Context
+        assert(c.actions:Has(&quot;sell&quot;),&quot;Official sell action unavailable&quot;)
+        assert(#c.config.data.sell.selected&gt;0,&quot;Select items first&quot;)
+        assert(table.find(c.state.data.rarityOrder,c.config.data.sell.protectRarity),&quot;Official rarity order required&quot;)
+        local function policy()
+            local s=c.config.data.sell
+            return s.protectRarity..&quot;|&quot;..table.concat(s.selected,&quot;|&quot;)..&quot;#&quot;..table.concat(c.config.data.favorites,&quot;|&quot;)..&quot;#&quot;..table.concat(c.state.data.rarityOrder,&quot;|&quot;)
+        end
+        local authorizedPolicy=policy()
+        self.lastSignature=nil
+        local function review()
+            if not self.Enabled then return end
+            if policy()~=authorizedPolicy then
+                c.manager:Stop(self.Name)
+                c.notify:Show(&quot;Sale policy changed; auto sell stopped&quot;,&quot;warning&quot;)
+                return
+            end
+            local plan=self:Plan()
+            local signature=c.salePlanner.signature(plan)
+            if signature==&quot;&quot; then self.lastSignature=nil; return end
+            if signature==self.lastSignature then return end
+            self.lastSignature=signature
+            local ok,err=c.actions:Run(&quot;sell&quot;,{items=plan},function(passed)
+                c.notify:Show(passed and &quot;Sale completed&quot; or &quot;Sale failed; review inventory&quot;,&quot;warning&quot;)
+            end)
+            if not ok then c.notify:Show(err,&quot;warning&quot;) end
+        end
+        -- Process only a fresh inventory observation after the user confirms.
+        self.Scope:Add(c.bus:On(&quot;state&quot;,function(key) if key==&quot;inventory&quot; then review() end end))
+    end
+    return m
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX15"><Properties><string name="Name">CameraController</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m = Base.new(&quot;CameraController&quot;)
+    function m:Start()
+        local c = self.Context
+        local camera = workspace.CurrentCamera
+        assert(camera, &quot;No current camera&quot;)
+        local oldType, oldFrame, oldFov = camera.CameraType, camera.CFrame, camera.FieldOfView
+        local input = c.runtime.services.UserInputService
+        local oldMouse = input.MouseBehavior
+        local position = camera.CFrame.Position
+        local pitch, yaw = camera.CFrame:ToOrientation()
+        camera.CameraType = Enum.CameraType.Scriptable
+        self.Scope:Add(function()
+            if camera.Parent then
+                camera.CameraType, camera.CFrame, camera.FieldOfView = oldType, oldFrame, oldFov
+            end
+            input.MouseBehavior = oldMouse
+        end)
+        local actions=c.runtime.services.ContextActionService
+        local actionName=&quot;AZVA_Fish_It_Freecam&quot;
+        actions:BindActionAtPriority(actionName,function()
+            return input:GetFocusedTextBox() and Enum.ContextActionResult.Pass or Enum.ContextActionResult.Sink
+        end,false,3000,Enum.KeyCode.W,Enum.KeyCode.A,Enum.KeyCode.S,Enum.KeyCode.D,Enum.KeyCode.Q,Enum.KeyCode.E)
+        self.Scope:Add(function() actions:UnbindAction(actionName) end)
+        self.Scope:Add(c.runtime.services.RunService.RenderStepped:Connect(function(dt)
+            if not camera.Parent or workspace.CurrentCamera ~= camera then return end
+            if input:GetFocusedTextBox() then return end
+            if input:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+                local delta = input:GetMouseDelta()
+                local sensitivity = c.config.data.camera.sensitivity * 0.01
+                yaw -= delta.X*sensitivity
+                pitch = math.clamp(pitch-delta.Y*sensitivity,-1.5,1.5)
+                input.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+            else input.MouseBehavior = oldMouse end
+            local rotation = CFrame.fromOrientation(pitch,yaw,0)
+            local direction = Vector3.zero
+            if input:IsKeyDown(Enum.KeyCode.W) then direction += Vector3.new(0,0,-1) end
+            if input:IsKeyDown(Enum.KeyCode.S) then direction += Vector3.new(0,0,1) end
+            if input:IsKeyDown(Enum.KeyCode.A) then direction += Vector3.new(-1,0,0) end
+            if input:IsKeyDown(Enum.KeyCode.D) then direction += Vector3.new(1,0,0) end
+            if input:IsKeyDown(Enum.KeyCode.E) then direction += Vector3.new(0,1,0) end
+            if input:IsKeyDown(Enum.KeyCode.Q) then direction += Vector3.new(0,-1,0) end
+            if direction.Magnitude &gt; 0 then position += rotation:VectorToWorldSpace(direction.Unit)*c.config.data.camera.speed*math.min(dt,0.1) end
+            camera.CFrame = CFrame.new(position)*rotation
+            camera.FieldOfView = c.config.data.camera.fov
+        end))
+    end
+    return m
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX16"><Properties><string name="Name">EventMonitor</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m = Base.new(&quot;EventMonitor&quot;)
+    function m:Start()
+        local c = self.Context
+        self.lastAlert = {}
+        local reminded={}
+        self.Scope:Add(c.bus:On(&quot;event&quot;,function(event)
+            if not event.active then reminded[event.name]=nil end
+            c.logger:Write(&quot;INFO&quot;,self.Name,event.name .. (event.active and &quot; started&quot; or &quot; ended&quot;))
+            local prefs = c.config.data.notifications
+            local selected=c.config.data.events[event.category]
+            if selected==nil then selected=c.config.data.events.special end
+            if event.active and selected and prefs.enabled and prefs.eventAlerts then
+                local last = self.lastAlert[event.name] or -math.huge
+                if os.clock()-last &gt;= prefs.cooldown then
+                    self.lastAlert[event.name] = os.clock()
+                    c.notify:Show(event.name .. &quot; detected&quot;,&quot;success&quot;)
+                end
+            end
+        end))
+        local alive=true
+        self.Scope:Add(function() alive=false end)
+        local worker=task.spawn(function()
+            while alive do
+                task.wait(2)
+                if not alive then break end
+                local prefs=c.config.data.notifications
+                local reminder=c.config.data.reminders
+                if reminder.enabled and prefs.enabled and prefs.eventAlerts then
+                    for name,event in pairs(c.state.data.activeEvents) do
+                        local remaining=event.endsAt and event.endsAt-os.time()
+                        local selected=c.config.data.events[event.category]
+                        if selected==nil then selected=c.config.data.events.special end
+                        if selected and remaining and remaining&gt;0 and remaining&lt;=reminder.seconds and reminded[name]~=event.endsAt then
+                            reminded[name]=event.endsAt
+                            c.notify:Show(name..&quot; ends in &quot;..math.ceil(remaining)..&quot;s&quot;,&quot;warning&quot;)
+                        end
+                    end
+                end
+            end
+        end)
+        self.Scope:Add(function() if worker and worker~=coroutine.running() then task.cancel(worker) end end)
+    end
+    return m
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX17"><Properties><string name="Name">FishingControl</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m=Base.new(&quot;FishingControl&quot;)
+    function m:Start()
+        local c=self.Context
+        assert(c.actions:Has(&quot;startFishing&quot;) and c.actions:Has(&quot;stopFishing&quot;),&quot;Official fishing controls unavailable&quot;)
+        local stopProvider=c.actions.providers.stopFishing
+        local function stopOfficial()
+            task.spawn(function()
+                local ok,result=pcall(function() return stopProvider:Invoke({}) end)
+                if not ok or result~=true then c.logger:Write(&quot;WARNING&quot;,&quot;FishingControl&quot;,&quot;Official stop failed&quot;) end
+            end)
+        end
+        self.stopOfficial=stopOfficial
+        self.requested=true
+        local ok,err=c.actions:Run(&quot;startFishing&quot;,{},function(passed)
+            if not passed then
+                self.requested=false
+                c.manager:Stop(self.Name)
+                c.notify:Show(&quot;Fishing start failed&quot;,&quot;warning&quot;)
+            elseif not self.Enabled then
+                stopOfficial()
+            end
+        end,function(passed) if passed then stopOfficial() end end)
+        if not ok then self.requested=false; error(err) end
+    end
+    function m:Stop()
+        if self.requested then
+            self.requested=false
+            if self.stopOfficial then self.stopOfficial() end
+        end
+    end
+    return m
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX18"><Properties><string name="Name">FishingMonitor</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m = Base.new(&quot;FishingMonitor&quot;)
+    function m:Start()
+        local c = self.Context
+        self.startedAt = os.clock()
+        self.stoppedAt=nil
+        self.catchCount=0
+        self.activityCount=0
+        self.lastChange = os.clock()
+        self.history = {}
+        local function changed(record)
+            self.lastChange = os.clock()
+            self.warned = false
+            table.insert(self.history,1,record)
+            if #self.history &gt; 100 then table.remove(self.history) end
+        end
+        self.Scope:Add(c.bus:On(&quot;activity&quot;,function(record) self.activityCount+=1; changed(record) end))
+        self.Scope:Add(c.bus:On(&quot;catch&quot;,function(record) self.catchCount+=1; changed(record) end))
+        local alive = true
+        self.Scope:Add(function() alive = false end)
+        local worker=task.spawn(function()
+            while alive do
+                task.wait(c.config.data.performance.monitorInterval)
+                if not alive then break end
+                if c.state.data.activity ~= &quot;Unknown&quot; and os.clock()-self.lastChange &gt;= c.config.data.fishing.timeout and not self.warned then
+                    self.warned = true
+                    c.logger:Write(&quot;WARNING&quot;,self.Name,&quot;Observed activity has not changed&quot;)
+                    if c.config.data.fishing.notify then c.notify:Show(&quot;Fishing activity is unchanged&quot;,&quot;warning&quot;) end
+                    if c.config.data.fishing.autoStop then c.manager:Stop(self.Name) end
+                end
+            end
+        end)
+        self.Scope:Add(function()
+            if worker and worker~=coroutine.running() then task.cancel(worker) end
+        end)
+    end
+    function m:Stop() self.warned = false; self.stoppedAt=os.clock() end
+    function m:Elapsed() return self.startedAt and math.floor((self.stoppedAt or os.clock())-self.startedAt) or 0 end
+    return m
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX19"><Properties><string name="Name">GameAutomation</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m=Base.new(&quot;GameAutomation&quot;)
+    function m:Start()
+        local c=self.Context
+        local cfg=table.clone(c.config.data.automation)
+        assert(cfg.spawnTotem or cfg.claimChest or cfg.lochNess,&quot;Select an automation first&quot;)
+        assert(not cfg.spawnTotem or c.actions:Has(&quot;spawnTotem&quot;),&quot;Totem action unavailable&quot;)
+        assert(not cfg.claimChest or c.actions:Has(&quot;claimPirateChest&quot;),&quot;Chest action unavailable&quot;)
+        assert(not cfg.lochNess or c.actions:Has(&quot;lochNess&quot;),&quot;Loch Ness action unavailable&quot;)
+        local function unchanged()
+            for key,value in pairs(cfg) do if c.config.data.automation[key]~=value then return false end end
+            return true
+        end
+        self.Scope:Add(c.bus:On(&quot;config&quot;,function()
+            if not unchanged() then
+                c.manager:Stop(self.Name)
+                c.notify:Show(&quot;Automation settings changed; restart to authorize&quot;,&quot;warning&quot;)
+            end
+        end))
+        local function run(action,payload)
+            local ok,err=c.actions:Run(action,payload)
+            if not ok then c.notify:Show(err,&quot;warning&quot;) end
+        end
+        self.Scope:Add(c.bus:On(&quot;event&quot;,function(e)
+            if not e.active then return end
+            if e.category==&quot;pirateChest&quot; and cfg.claimChest then run(&quot;claimPirateChest&quot;,{name=e.name}) end
+            if e.category==&quot;lochNess&quot; and cfg.lochNess then run(&quot;lochNess&quot;,{name=e.name}) end
+        end))
+        local alive=true
+        self.Scope:Add(function() alive=false end)
+        local worker=task.spawn(function()
+            while alive do
+                task.wait(cfg.totemInterval)
+                if alive and cfg.spawnTotem then run(&quot;spawnTotem&quot;,{}) end
+            end
+        end)
+        self.Scope:Add(function() if worker and worker~=coroutine.running() then task.cancel(worker) end end)
+    end
+    return m
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX20"><Properties><string name="Name">PerformanceMonitor</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m = Base.new(&quot;PerformanceMonitor&quot;)
+    function m:Start()
+        local c = self.Context
+        local frames, elapsed = 0, 0
+        self.sample = nil
+        self.Scope:Add(c.runtime.services.RunService.RenderStepped:Connect(function(dt)
+            frames += 1
+            elapsed += dt
+            if elapsed &gt;= c.config.data.performance.updateInterval then
+                local ok, memory = pcall(function() return c.runtime.services.Stats:GetTotalMemoryUsageMb() end)
+                self.sample = { fps=frames/elapsed, frameMs=elapsed/frames*1000, memory=ok and memory or nil }
+                frames, elapsed = 0, 0
+            end
+        end))
+    end
+    function m:Stop() self.sample = nil end
+    return m
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX21"><Properties><string name="Name">ShopMonitor</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m=Base.new(&quot;ShopMonitor&quot;)
+    function m:Start()
+        local c=self.Context
+        local previous={}
+        local function index(list)
+            local map={}
+            for _,item in ipairs(list) do map[item.name]={price=item.price,available=item.available} end
+            return map
+        end
+        previous=index(c.state.data.catalog)
+        self.Scope:Add(c.bus:On(&quot;state&quot;,function(key,list)
+            if key~=&quot;catalog&quot; then return end
+            local next=index(list)
+            for name,item in pairs(next) do
+                local old=previous[name]
+                if old and (old.price~=item.price or old.available~=item.available) then
+                    local change={name=name,time=os.time(),price=item.price,available=item.available}
+                    c.state:Prepend(&quot;priceHistory&quot;,change,100)
+                    local prefs=c.config.data.shopAlerts
+                    if (prefs.price and old.price~=item.price) or (prefs.availability and old.available~=item.available) then
+                        c.notify:Show(name..&quot; listing changed&quot;,&quot;info&quot;)
+                    end
+                end
+            end
+            previous=next
+        end))
+    end
+    return m
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX22"><Properties><string name="Name">WebhookManager</string><ProtectedString name="Source">--!nonstrict
+return function(Base)
+    local m = Base.new(&quot;WebhookManager&quot;)
+    local function send(c, message)
+        local cfg = c.config.data.webhook
+        if not cfg.enabled then return false, &quot;Webhook disabled&quot; end
+        if not string.match(cfg.url,&quot;^https://[%w%.%-]+[:%d]*/[^%s]+$&quot;) then return false, &quot;Valid HTTPS URL required&quot; end
+        if c.runtime.capabilities.HTTP ~= &quot;Available&quot; then return false, &quot;HTTP unsupported&quot; end
+        local body = c.runtime.services.HttpService:JSONEncode({content=&quot;AZVA Fish It: &quot; .. message, allowed_mentions={parse={}}})
+        local ok, response = pcall(c.runtime.request,{Url=cfg.url,Method=&quot;POST&quot;,Headers={[&quot;Content-Type&quot;]=&quot;application/json&quot;},Body=body})
+        if not ok or type(response) ~= &quot;table&quot; then return false, &quot;Request failed&quot; end
+        local status = response.StatusCode or response.Status
+        if type(status) ~= &quot;number&quot; or status &lt; 200 or status &gt;= 300 then return false, &quot;Endpoint rejected request&quot; end
+        return true, &quot;Notification sent&quot;
+    end
+    function m:Test() return send(self.Context,&quot;Test notification&quot;) end
+    function m:Session(ending)
+        local c=self.Context
+        if (self.Enabled or ending) and c.config.data.webhook.categories.session then
+            return send(c,ending and &quot;Session ended&quot; or &quot;Session started&quot;)
+        end
+        return false,&quot;Session notifications disabled&quot;
+    end
+    function m:Start()
+        local c = self.Context
+        self.lastSent={}
+        local function queue(category,message)
+            if not self.Enabled or not c.config.data.webhook.enabled then return end
+            local now=os.clock()
+            if now-(self.lastSent[category] or -math.huge)&lt;c.config.data.notifications.cooldown then return end
+            self.lastSent[category]=now
+            task.spawn(function()
+                if self.Enabled then send(c,message) end
+            end)
+        end
+        self.Scope:Add(c.bus:On(&quot;event&quot;,function(e)
+            if c.config.data.webhook.categories.event and e.active then
+                queue(&quot;event&quot;,&quot;Event detected&quot;)
+            end
+        end))
+        self.Scope:Add(c.bus:On(&quot;log&quot;,function(entry)
+            local categories = c.config.data.webhook.categories
+            if (entry.level == &quot;ERROR&quot; and categories.error) or (entry.level == &quot;WARNING&quot; and categories.warning) then
+                queue(entry.level,&quot;Runtime &quot; .. string.lower(entry.level))
+            end
+        end))
+        self.Scope:Add(c.bus:On(&quot;activity&quot;,function()
+            if c.config.data.webhook.categories.activity then queue(&quot;activity&quot;,&quot;Activity updated&quot;) end
+        end))
+        self.Scope:Add(c.bus:On(&quot;config&quot;,function()
+            if c.config.data.webhook.categories.config then queue(&quot;config&quot;,&quot;Configuration updated&quot;) end
+        end))
+    end
+    return m
+end
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX35"><Properties><string name="Name">services</string></Properties><Item class="ModuleScript" referent="RBX24"><Properties><string name="Name">ActionService</string><ProtectedString name="Source">--!nonstrict
+-- Explicit game-owned local action providers. No remote discovery is performed.
+local Actions={}
+Actions.__index=Actions
+local allowed={startFishing=true,stopFishing=true,spawnTotem=true,claimPirateChest=true,lochNess=true,teleport=true,purchase=true,sell=true}
+function Actions.new(bus,logger)
+    return setmetatable({bus=bus,logger=logger,providers={},busy={},generation=0,closed=false},Actions)
+end
+function Actions:Register(providers)
+    if self.closed or type(providers)~=&quot;table&quot; then return false,&quot;Expected action providers&quot; end
+    local nextProviders={}
+    for name,provider in pairs(providers) do
+        if not allowed[name] or typeof(provider)~=&quot;Instance&quot; or not provider:IsA(&quot;BindableFunction&quot;) then
+            return false,&quot;Only supported local BindableFunctions may be registered&quot;
+        end
+        nextProviders[name]=provider
+    end
+    self.bus:Emit(&quot;actionsChanging&quot;)
+    self.generation+=1
+    self.providers=nextProviders
+    self.busy={}
+    self.bus:Emit(&quot;actions&quot;)
+    return true
+end
+function Actions:Has(name)
+    local p=self.providers[name]
+    return not self.closed and p~=nil and p.Parent~=nil
+end
+function Actions:Run(name,payload,done,onStale)
+    if not self:Has(name) then return false,&quot;Official action unavailable&quot; end
+    if self.busy[name] then return false,&quot;Action already running&quot; end
+    local generation=self.generation
+    local provider=self.providers[name]
+    self.busy[name]=true
+    task.spawn(function()
+        local ok,success=pcall(function() return provider:Invoke(payload) end)
+        local passed=ok and success==true
+        if self.closed or generation~=self.generation then
+            if onStale then onStale(passed) end
+            return
+        end
+        self.busy[name]=nil
+        self.logger:Write(passed and &quot;SUCCESS&quot; or &quot;WARNING&quot;,&quot;Actions&quot;,name..(passed and &quot; completed&quot; or &quot; failed&quot;))
+        self.bus:Emit(&quot;actionResult&quot;,name,passed)
+        if done then done(passed) end
+    end)
+    return true
+end
+function Actions:Destroy()
+    self.closed=true; self.generation+=1; self.providers={}; self.busy={}
+end
+return Actions
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX25"><Properties><string name="Name">ConfigService</string><ProtectedString name="Source">--!nonstrict
+local Config = {}
+Config.__index = Config
+local pages = { Dashboard=true, Fishing=true, [&quot;Fish Filter&quot;]=true, Events=true, Teleport=true, Shop=true, Visual=true, Webhook=true, Settings=true }
+local function copy(v)
+    if type(v) ~= &quot;table&quot; then return v end
+    local r = {}
+    for k, x in pairs(v) do r[k] = copy(x) end
+    return r
+end
+local ranges = {
+    [&quot;ui.scale&quot;]={0.65,1.4}, [&quot;ui.transparency&quot;]={0,0.5},
+    [&quot;notifications.cooldown&quot;]={0,3600}, [&quot;performance.updateInterval&quot;]={1,30},
+    [&quot;performance.monitorInterval&quot;]={1,60}, [&quot;fishing.timeout&quot;]={10,3600},
+    [&quot;filter.minSize&quot;]={0,1e9}, [&quot;camera.speed&quot;]={1,100},
+    [&quot;camera.sensitivity&quot;]={0.05,2}, [&quot;camera.fov&quot;]={40,110},
+    [&quot;automation.totemInterval&quot;]={60,3600},
+    [&quot;buy.budget&quot;]={0,1e9},
+    [&quot;reminders.seconds&quot;]={5,300},
+}
+function Config.new(http, defaults, bus)
+    return setmetatable({ http=http, defaults=defaults, data=copy(defaults), bus=bus }, Config)
+end
+function Config:Validate(input)
+    if type(input) ~= &quot;table&quot; then return nil, &quot;Expected an object&quot; end
+    if input.version and input.version ~= &quot;1.1.0&quot; and input.version ~= &quot;1.0.0&quot; and input.version ~= &quot;0.9.0&quot; then return nil, &quot;Unsupported configuration version&quot; end
+    local function merge(base, source, prefix)
+        local out = copy(base)
+        if type(source) ~= &quot;table&quot; then return out end
+        for k, v in pairs(base) do
+            local candidate = source[k]
+            local path = prefix == &quot;&quot; and k or prefix .. &quot;.&quot; .. k
+            if path == &quot;favorites&quot; or path == &quot;waypoints&quot; or path == &quot;sell.selected&quot; or path == &quot;buy.selected&quot; then
+                local list = {}
+                if type(candidate) == &quot;table&quot; then
+                    for i, item in ipairs(candidate) do
+                        if i &gt; 200 then break end
+                        if path==&quot;sell.selected&quot; and i&gt;8 then break end
+                        if path==&quot;buy.selected&quot; and i&gt;4 then break end
+                        if (path == &quot;favorites&quot; or path == &quot;sell.selected&quot; or path==&quot;buy.selected&quot;) and type(item) == &quot;string&quot; then table.insert(list, string.sub(item,1,100))
+                        elseif path == &quot;waypoints&quot; and type(item) == &quot;table&quot; and type(item.name) == &quot;string&quot; and type(item.x) == &quot;number&quot; and type(item.y) == &quot;number&quot; and type(item.z) == &quot;number&quot; then
+                            if math.abs(item.x)&lt;1e7 and math.abs(item.y)&lt;1e7 and math.abs(item.z)&lt;1e7 then
+                                table.insert(list,{name=string.sub(item.name,1,80),x=item.x,y=item.y,z=item.z})
+                            end
+                        end
+                    end
+                end
+                out[k] = list
+            elseif type(v) == &quot;table&quot; then out[k] = merge(v, candidate, path)
+            elseif type(candidate) == type(v) then
+                if type(v) == &quot;number&quot; then
+                    local range = ranges[path]
+                    if candidate == candidate and math.abs(candidate) &lt; math.huge then
+                        out[k] = range and math.clamp(candidate,range[1],range[2]) or candidate
+                    end
+                elseif type(v) == &quot;string&quot; then out[k] = string.sub(candidate,1,2048)
+                else out[k] = candidate end
+            end
+        end
+        return out
+    end
+    local result = merge(self.defaults,input,&quot;&quot;)
+    result.version = &quot;1.1.0&quot;
+    if not pages[result.ui.defaultPage] then result.ui.defaultPage = &quot;Dashboard&quot; end
+    if result.theme ~= &quot;Purple&quot; and result.theme ~= &quot;Blue&quot; then result.theme = &quot;Purple&quot; end
+    if result.language ~= &quot;en&quot; and result.language ~= &quot;id&quot; then result.language = &quot;en&quot; end
+    if result.webhook.url ~= &quot;&quot; and not string.match(result.webhook.url, &quot;^https://[%w%.%-]+[:%d]*/[^%s]+$&quot;) then
+        result.webhook.url = &quot;&quot;; result.webhook.enabled = false
+    end
+    local validKeys = {}
+    for _, item in ipairs(Enum.KeyCode:GetEnumItems()) do validKeys[item.Name] = true end
+    for k, key in pairs(result.keybinds) do
+        if not validKeys[key] then result.keybinds[k] = self.defaults.keybinds[k] end
+    end
+    return result
+end
+function Config:Decode(raw)
+    if type(raw) ~= &quot;string&quot; or #raw &gt; 100000 then return false, &quot;Invalid configuration size&quot; end
+    local ok, value = pcall(self.http.JSONDecode,self.http,raw)
+    if not ok then return false, &quot;Invalid JSON&quot; end
+    local result, err = self:Validate(value)
+    if not result then return false, err end
+    self.data = result
+    self.bus:Emit(&quot;config&quot;)
+    return true
+end
+function Config:Encode(includeSecrets)
+    local data = copy(self.data)
+    if not includeSecrets then data.webhook.url = &quot;&quot;; data.webhook.enabled = false end
+    local ok, raw = pcall(self.http.JSONEncode,self.http,data)
+    if not ok then return nil, &quot;JSON encoding failed&quot; end
+    return raw
+end
+function Config:Set(path, value)
+    local node = self.data
+    local parts = string.split(path, &quot;.&quot;)
+    for i=1,#parts-1 do if type(node[parts[i]]) ~= &quot;table&quot; then return false end; node=node[parts[i]] end
+    if node[parts[#parts]] == nil then return false end
+    node[parts[#parts]] = value
+    local validated = self:Validate(self.data)
+    if validated then self.data = validated end
+    self.bus:Emit(&quot;config&quot;)
+    return true
+end
+function Config:Reset() self.data = copy(self.defaults); self.bus:Emit(&quot;config&quot;) end
+return Config
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX26"><Properties><string name="Name">DataService</string><ProtectedString name="Source">--!nonstrict
+local Data = {}
+Data.__index = Data
+local function cleanText(v, fallback)
+    return type(v) == &quot;string&quot; and string.sub(v,1,100) or fallback
+end
+local function finite(v) return type(v) == &quot;number&quot; and v == v and math.abs(v) &lt; 1e12 end
+function Data.new(state, bus, logger)
+    return setmetatable({ state=state, bus=bus, logger=logger, catchCount=0, eventCount=0 },Data)
+end
+-- Call only from an authorized game integration. No remote discovery is performed.
+function Data:Observe(kind, payload)
+    if self.paused then return false,&quot;Monitoring paused&quot; end
+    if type(payload) ~= &quot;table&quot; then return false, &quot;Expected table&quot; end
+    local record = { time = os.time() }
+    if kind == &quot;catch&quot; then
+        record.name = cleanText(payload.name,nil)
+        if not record.name then return false, &quot;Catch name required&quot; end
+        record.rarity = cleanText(payload.rarity,&quot;Unknown&quot;)
+        record.mutation = cleanText(payload.mutation,&quot;None&quot;)
+        record.size = finite(payload.size) and payload.size &gt;= 0 and payload.size or nil
+        record.collection = cleanText(payload.collection,&quot;&quot;)
+        self.catchCount += 1
+        local key=string.lower(record.name)
+        self.state.data.collectionSeen[key]=(self.state.data.collectionSeen[key] or 0)+1
+        if record.size then
+            local range=self.state.data.sizeRanges[key] or {min=record.size,max=record.size}
+            range.min=math.min(range.min,record.size); range.max=math.max(range.max,record.size)
+            self.state.data.sizeRanges[key]=range
+        end
+        self.state:Prepend(&quot;catches&quot;,record)
+        self.bus:Emit(&quot;catch&quot;,record)
+    elseif kind == &quot;activity&quot; then
+        record.name = cleanText(payload.name,nil)
+        if not record.name then return false, &quot;Activity name required&quot; end
+        if self.state.data.activity ~= record.name then
+            self.state:Change(&quot;activity&quot;,record.name)
+            self.state:Change(&quot;activityAt&quot;,os.clock())
+            self.bus:Emit(&quot;activity&quot;,record)
+        end
+    elseif kind == &quot;event&quot; then
+        record.name = cleanText(payload.name,nil)
+        if not record.name or type(payload.active) ~= &quot;boolean&quot; then return false, &quot;Event name and active required&quot; end
+        record.active = payload.active
+        record.category = cleanText(payload.category,&quot;special&quot;)
+        record.endsAt = finite(payload.endsAt) and payload.endsAt or nil
+        local active = table.clone(self.state.data.activeEvents)
+        local changed = (active[record.name] ~= nil) ~= record.active
+        if record.active then active[record.name] = record else active[record.name] = nil end
+        self.state:Change(&quot;activeEvents&quot;,active)
+        if changed then
+            if record.active then self.eventCount += 1 end
+            self.state:Prepend(&quot;events&quot;,record)
+            self.bus:Emit(&quot;event&quot;,record)
+        end
+    elseif kind == &quot;purchase&quot; then
+        record.name=cleanText(payload.name,nil)
+        if not record.name then return false,&quot;Purchase name required&quot; end
+        record.price=finite(payload.price) and math.max(0,payload.price) or nil
+        self.state:Prepend(&quot;purchases&quot;,record,100)
+    elseif kind == &quot;merchant&quot; then
+        record.name=cleanText(payload.name,nil)
+        if not record.name or type(payload.active)~=&quot;boolean&quot; then return false,&quot;Merchant name and active required&quot; end
+        record.active=payload.active
+        self.state:Change(&quot;merchant&quot;,record)
+    elseif kind == &quot;rarityOrder&quot; then
+        local list,seen={},{}
+        for i,name in ipairs(payload) do
+            if i&gt;30 then break end
+            if type(name)~=&quot;string&quot; or name==&quot;&quot; then return false,&quot;Invalid rarity order&quot; end
+            name=string.sub(name,1,100)
+            if seen[name] then return false,&quot;Invalid rarity order&quot; end
+            seen[name]=true
+            table.insert(list,name)
+        end
+        if table.concat(list,&quot;|&quot;)~=table.concat(self.state.data.rarityOrder,&quot;|&quot;) then self.state:Change(&quot;rarityOrder&quot;,list) end
+    elseif kind == &quot;locations&quot; then
+        local list={}
+        for i,item in ipairs(payload) do
+            if i&gt;200 then break end
+            if type(item)==&quot;table&quot; and type(item.name)==&quot;string&quot; and finite(item.x) and finite(item.y) and finite(item.z)
+                and math.abs(item.x)&lt;1e7 and math.abs(item.y)&lt;1e7 and math.abs(item.z)&lt;1e7 then
+                table.insert(list,{name=cleanText(item.name,&quot;Location&quot;),x=item.x,y=item.y,z=item.z})
+            end
+        end
+        self.state:Change(&quot;locations&quot;,list)
+    elseif kind == &quot;inventory&quot; or kind == &quot;catalog&quot; or kind == &quot;fishCatalog&quot; then
+        local list = {}
+        for i, item in ipairs(payload) do
+            if i &gt; 500 then break end
+            if type(item) == &quot;table&quot; and type(item.name) == &quot;string&quot; then
+                local available = nil
+                if type(item.available) == &quot;boolean&quot; then available = item.available end
+                table.insert(list,{ name=cleanText(item.name,&quot;&quot;), category=cleanText(item.category,&quot;Unknown&quot;),
+                    rarity=cleanText(item.rarity,&quot;Unknown&quot;),
+                    collection=cleanText(item.collection,&quot;&quot;),
+                    currency=cleanText(item.currency,&quot;Unknown&quot;),
+                    quantity=finite(item.quantity) and math.max(0,item.quantity) or nil,
+                    price=finite(item.price) and math.max(0,item.price) or nil,
+                    description=cleanText(item.description,&quot;&quot;), available=available })
+            end
+        end
+        self.state:Change(kind,list)
+        if kind == &quot;inventory&quot; then self.state:Prepend(&quot;inventoryHistory&quot;,{time=record.time, count=#list},100) end
+    else return false, &quot;Unsupported observation&quot; end
+    return true
+end
+return Data
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX27"><Properties><string name="Name">GameDetector</string><ProtectedString name="Source">--!strict
+local Detector = {}
+function Detector.detect(): string
+    local ok, name = pcall(function() return game.Name end)
+    if ok and string.lower(name) == &quot;fish it&quot; then return &quot;Fish It (name match)&quot; end
+    return &quot;Unverified&quot;
+end
+return Detector
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX28"><Properties><string name="Name">InputService</string><ProtectedString name="Source">--!nonstrict
+local Input = {}
+function Input.bind(service,config,scope,actions)
+    scope:Add(service.InputBegan:Connect(function(key,processed)
+        if processed or service:GetFocusedTextBox() then return end
+        local binds = config.data.keybinds
+        for name, action in pairs(actions) do
+            if key.KeyCode.Name == binds[name] then action() end
+        end
+    end))
+end
+return Input
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX29"><Properties><string name="Name">LibraryService</string><ProtectedString name="Source">--!nonstrict
+local Library={}
+Library.__index=Library
+function Library.new(config) return setmetatable({config=config},Library) end
+function Library:FindFavorite(name)
+    for i,v in ipairs(self.config.data.favorites) do if string.lower(v)==string.lower(name) then return i end end
+end
+function Library:AddFavorite(name)
+    name=string.sub(name,1,100)
+    if name==&quot;&quot; or self:FindFavorite(name) or #self.config.data.favorites&gt;=200 then return false end
+    table.insert(self.config.data.favorites,name)
+    return true
+end
+function Library:RemoveFavorite(name)
+    local i=self:FindFavorite(name)
+    if not i then return false end
+    table.remove(self.config.data.favorites,i)
+    return true
+end
+function Library:Matches(e)
+    local cfg=self.config.data.filter
+    local function has(a,b) return string.find(string.lower(a or &quot;&quot;),string.lower(b),1,true)~=nil end
+    return (not cfg.favoritesOnly or self:FindFavorite(e.name)~=nil)
+        and has(e.name,cfg.name) and has(e.rarity,cfg.rarity) and has(e.mutation,cfg.mutation)
+        and has(e.collection,cfg.collection) and (e.size or 0)&gt;=cfg.minSize
+end
+return Library
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX30"><Properties><string name="Name">NotificationService</string><ProtectedString name="Source">--!nonstrict
+local Notify = {}
+Notify.__index = Notify
+function Notify.new(config,bus)
+    return setmetatable({config=config,bus=bus},Notify)
+end
+function Notify:Show(message,level)
+    if self.config.data.notifications.enabled then self.bus:Emit(&quot;toast&quot;,message,level or &quot;info&quot;) end
+end
+return Notify
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX31"><Properties><string name="Name">RuntimeCapabilities</string><ProtectedString name="Source">--!nonstrict
+local Runtime = {}
+function Runtime.detect()
+    local env = {}
+    if type(getgenv) == &quot;function&quot; then
+        local ok, result = pcall(getgenv)
+        if ok and type(result) == &quot;table&quot; then env = result end
+    end
+    local caps = {}
+    local services = {}
+    for _, name in ipairs({&quot;Players&quot;,&quot;HttpService&quot;,&quot;UserInputService&quot;,&quot;ContextActionService&quot;,&quot;RunService&quot;,&quot;TweenService&quot;,&quot;TextService&quot;,&quot;Stats&quot;,&quot;Workspace&quot;}) do
+        local ok, value = pcall(game.GetService, game, name)
+        caps[name] = ok and value and &quot;Available&quot; or &quot;Error&quot;
+        if ok then services[name] = value end
+    end
+    local function find(name)
+        return env[name] or (getfenv and getfenv(0)[name])
+    end
+    local read, write = find(&quot;readfile&quot;), find(&quot;writefile&quot;)
+    local request = find(&quot;request&quot;) or find(&quot;http_request&quot;)
+    local synEnv = env.syn
+    if not request and type(synEnv) == &quot;table&quot; then request = synEnv.request end
+    local player = services.Players and services.Players.LocalPlayer
+    caps.UI = player and player:FindFirstChildOfClass(&quot;PlayerGui&quot;) and &quot;Available&quot; or &quot;Unavailable&quot;
+    caps.JSON = services.HttpService and &quot;Available&quot; or &quot;Unavailable&quot;
+    caps.Input = services.UserInputService and &quot;Available&quot; or &quot;Unavailable&quot;
+    caps.File = type(read) == &quot;function&quot; and type(write) == &quot;function&quot; and &quot;Available&quot; or &quot;Unsupported&quot;
+    caps.HTTP = type(request) == &quot;function&quot; and &quot;Available&quot; or &quot;Unsupported&quot;
+    return { capabilities = caps, services = services, read = read, write = write, request = request, player = player }
+end
+return Runtime
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX32"><Properties><string name="Name">SalePlanner</string><ProtectedString name="Source">--!nonstrict
+local Planner={}
+function Planner.plan(inventory,selected,favorites,protectedRarity,order)
+    local ranks={}
+    for i,name in ipairs(order or {}) do ranks[name]=i end
+    local wanted,protected={},{}
+    for _,name in ipairs(selected) do wanted[string.lower(name)]=true end
+    for _,name in ipairs(favorites) do protected[string.lower(name)]=true end
+    local threshold=ranks[protectedRarity]
+    if not threshold then return {} end
+    local counts={}
+    for _,item in ipairs(inventory) do
+        local key=string.lower(item.name or &quot;&quot;)
+        counts[key]=(counts[key] or 0)+1
+    end
+    local result={}
+    for _,item in ipairs(inventory) do
+        local key=string.lower(item.name or &quot;&quot;)
+        local rank=ranks[item.rarity or &quot;&quot;]
+        local qty=item.quantity
+        -- Unknown rarity and quantities are never eligible.
+        if counts[key]==1 and wanted[key] and not protected[key] and rank and rank&lt;threshold and type(qty)==&quot;number&quot; and qty&gt;=1 then
+            table.insert(result,{name=item.name,quantity=math.floor(qty),rarity=item.rarity})
+        end
+    end
+    table.sort(result,function(a,b) return a.name&lt;b.name end)
+    return result
+end
+function Planner.signature(plan)
+    local parts={}
+    for _,item in ipairs(plan) do table.insert(parts,item.name..&quot;:&quot;..item.quantity..&quot;:&quot;..item.rarity) end
+    return table.concat(parts,&quot;|&quot;)
+end
+return Planner
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX33"><Properties><string name="Name">StorageService</string><ProtectedString name="Source">--!nonstrict
+local Storage = {}
+Storage.__index = Storage
+function Storage.new(runtime, config, logger)
+    return setmetatable({ runtime = runtime, config = config, logger = logger, path = &quot;AZVA_Fish_It.json&quot;, memory = nil }, Storage)
+end
+function Storage:Export() return self.config:Encode(true) end
+function Storage:Import(raw) return self.config:Decode(raw) end
+function Storage:Save()
+    local raw, err = self:Export()
+    if not raw then return false, err end
+    self.memory = raw
+    if self.runtime.capabilities.File ~= &quot;Available&quot; then
+        self.logger:Write(&quot;WARNING&quot;, &quot;Storage&quot;, &quot;Saved in memory for this session&quot;)
+        return true, &quot;Session only&quot;
+    end
+    local ok, failure = pcall(self.runtime.write, self.path, raw)
+    if not ok then self.logger:Write(&quot;ERROR&quot;, &quot;Storage&quot;, &quot;File write failed&quot;); return false, &quot;File write failed&quot; end
+    self.logger:Write(&quot;SUCCESS&quot;, &quot;Storage&quot;, &quot;Configuration saved&quot;)
+    return true, &quot;Saved&quot;
+end
+function Storage:Load()
+    local raw = self.memory
+    if self.runtime.capabilities.File == &quot;Available&quot; then
+        local ok, result = pcall(self.runtime.read, self.path)
+        if ok then raw = result end
+    end
+    if not raw then return false, &quot;No saved configuration&quot; end
+    local ok, err = self:Import(raw)
+    self.logger:Write(ok and &quot;SUCCESS&quot; or &quot;WARNING&quot;, &quot;Storage&quot;, ok and &quot;Configuration loaded&quot; or &quot;Invalid configuration ignored&quot;)
+    return ok, err
+end
+return Storage
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX34"><Properties><string name="Name">WaypointService</string><ProtectedString name="Source">--!nonstrict
+local Waypoints={}
+Waypoints.__index=Waypoints
+function Waypoints.new(config,runtime,state)
+    return setmetatable({config=config,runtime=runtime,state=state},Waypoints)
+end
+function Waypoints:Position()
+    local p=self.runtime.player
+    local root=p and p.Character and p.Character:FindFirstChild(&quot;HumanoidRootPart&quot;)
+    return root and root:IsA(&quot;BasePart&quot;) and root.Position or nil
+end
+function Waypoints:Add(name)
+    local p=self:Position()
+    if not p or #self.config.data.waypoints&gt;=200 then return false end
+    table.insert(self.config.data.waypoints,{name=string.sub(name~=&quot;&quot; and name or &quot;Waypoint&quot;,1,80),x=p.X,y=p.Y,z=p.Z})
+    table.insert(self.state.data.locationHistory,1,string.format(&quot;%.1f, %.1f, %.1f&quot;,p.X,p.Y,p.Z))
+    if #self.state.data.locationHistory&gt;100 then table.remove(self.state.data.locationHistory) end
+    return true
+end
+function Waypoints:Rename(index,name)
+    local w=self.config.data.waypoints[index]
+    if not w or name==&quot;&quot; then return false end
+    w.name=string.sub(name,1,80)
+    return true
+end
+function Waypoints:Delete(index)
+    if not self.config.data.waypoints[index] then return false end
+    table.remove(self.config.data.waypoints,index)
+    return true
+end
+return Waypoints
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX54"><Properties><string name="Name">ui</string></Properties><Item class="ModuleScript" referent="RBX36"><Properties><string name="Name">Components</string><ProtectedString name="Source">--!nonstrict
+local UI = {}
+UI.__index = UI
+function UI.new(theme, tween, reduced, dictionary)
+    return setmetatable({ t=theme, tween=tween, reduced=reduced, dictionary=dictionary or {} },UI)
+end
+function UI:Translate(text) return self.dictionary[text] or text end
+function UI:New(class, props, parent)
+    local obj = Instance.new(class)
+    for k,v in pairs(props or {}) do obj[k] = v end
+    obj.Parent = parent
+    return obj
+end
+function UI:Round(obj,r)
+    self:New(&quot;UICorner&quot;,{CornerRadius=UDim.new(0,r or 10)},obj)
+end
+function UI:Border(obj)
+    self:New(&quot;UIStroke&quot;,{Color=self.t.border,Thickness=1,ApplyStrokeMode=Enum.ApplyStrokeMode.Border},obj)
+end
+function UI:Pad(obj,n)
+    self:New(&quot;UIPadding&quot;,{PaddingLeft=UDim.new(0,n),PaddingRight=UDim.new(0,n),PaddingTop=UDim.new(0,n),PaddingBottom=UDim.new(0,n)},obj)
+end
+function UI:List(obj, horizontal, gap)
+    return self:New(&quot;UIListLayout&quot;,{FillDirection=horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical,
+        SortOrder=Enum.SortOrder.LayoutOrder,Padding=UDim.new(0,gap or 8)},obj)
+end
+function UI:Label(parent,text,size,color,weight)
+    return self:New(&quot;TextLabel&quot;,{BackgroundTransparency=1,Text=self:Translate(text),TextColor3=color or self.t.text,
+        Font=weight and Enum.Font.GothamMedium or Enum.Font.Gotham,TextSize=size or 14,
+        TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Center,
+        Size=UDim2.new(1,0,0,(size or 14)+8)},parent)
+end
+function UI:Button(parent,text,callback,accent)
+    local base = accent and self.t.primary or self.t.card
+    local b = self:New(&quot;TextButton&quot;,{Text=self:Translate(text),Font=Enum.Font.GothamMedium,TextSize=13,TextColor3=self.t.text,
+        BackgroundColor3=base,AutoButtonColor=false,Size=UDim2.new(0,130,0,34)},parent)
+    self:Round(b,8); self:Border(b)
+    local function shade(color)
+        if self.reduced() then b.BackgroundColor3=color
+        else self.tween:Create(b,TweenInfo.new(0.14),{BackgroundColor3=color}):Play() end
+    end
+    b.MouseEnter:Connect(function() shade(base:Lerp(self.t.accent,0.19)) end)
+    b.MouseLeave:Connect(function() shade(base) end)
+    b.Activated:Connect(callback)
+    return b
+end
+function UI:Tooltip(obj,text)
+    local tip
+    local hovering=false
+    obj.MouseEnter:Connect(function()
+        hovering=true
+        task.delay(0.5,function()
+            if not hovering or not obj.Parent then return end
+            if tip then tip:Destroy() end
+            tip=self:New(&quot;TextLabel&quot;,{Text=self:Translate(text),TextColor3=self.t.text,BackgroundColor3=self.t.sidebar,
+                Font=Enum.Font.Gotham,TextSize=12,TextWrapped=true,Position=UDim2.new(0,0,1,3),
+                Size=UDim2.fromOffset(180,44),ZIndex=12},obj)
+            self:Round(tip,7); self:Border(tip)
+        end)
+    end)
+    obj.MouseLeave:Connect(function() hovering=false; if tip then tip:Destroy(); tip=nil end end)
+end
+function UI:Card(parent)
+    local f=self:New(&quot;Frame&quot;,{BackgroundColor3=self.t.card,Size=UDim2.new(1,0,0,100)},parent)
+    self:Round(f,12); self:Border(f)
+    return f
+end
+function UI:Input(parent,placeholder,value,onCommit)
+    local b=self:New(&quot;TextBox&quot;,{Text=value or &quot;&quot;,PlaceholderText=self:Translate(placeholder),PlaceholderColor3=self.t.muted,
+        TextColor3=self.t.text,BackgroundColor3=self.t.bg,Font=Enum.Font.Gotham,TextSize=13,
+        ClearTextOnFocus=false,Size=UDim2.new(1,0,0,36)},parent)
+    self:Round(b,8); self:Border(b)
+    b.FocusLost:Connect(function(enter) onCommit(b.Text,enter) end)
+    return b
+end
+function UI:Toggle(parent,title,initial,callback)
+    local row=self:New(&quot;Frame&quot;,{BackgroundTransparency=1,Size=UDim2.new(1,0,0,36)},parent)
+    self:Label(row,title,14).Size=UDim2.new(1,-65,1,0)
+    local state=initial
+    local b=self:New(&quot;TextButton&quot;,{Text=&quot;&quot;,AutoButtonColor=false,BackgroundColor3=self.t.border},row)
+    self:Round(b,20)
+    b.Size=UDim2.fromOffset(48,25); b.Position=UDim2.new(1,-48,0.5,-12)
+    local knob=self:New(&quot;Frame&quot;,{Size=UDim2.fromOffset(17,17),BackgroundColor3=self.t.text},b)
+    self:Round(knob,20)
+    local function draw()
+        b.BackgroundColor3=state and self.t.primary or self.t.border
+        knob.Position=state and UDim2.new(1,-21,0,4) or UDim2.fromOffset(4,4)
+    end
+    draw()
+    b.Activated:Connect(function() state=not state; draw(); callback(state) end)
+    return row
+end
+function UI:Slider(parent,title,value,min,max,step,callback)
+    local row=self:New(&quot;Frame&quot;,{BackgroundTransparency=1,Size=UDim2.new(1,0,0,58)},parent)
+    local label=self:Label(row,title .. &quot;  &quot; .. tostring(value),13)
+    local track=self:New(&quot;TextButton&quot;,{Text=&quot;&quot;,AutoButtonColor=false,BackgroundTransparency=1,
+        Position=UDim2.new(0,0,0,30),Size=UDim2.new(1,0,0,24)},row)
+    local rail=self:New(&quot;Frame&quot;,{BackgroundColor3=self.t.border,Position=UDim2.new(0,0,0.5,-4),Size=UDim2.new(1,0,0,8)},track)
+    self:Round(rail,8)
+    local fill=self:New(&quot;Frame&quot;,{BackgroundColor3=self.t.primary,Size=UDim2.new((value-min)/(max-min),0,1,0)},rail)
+    self:Round(fill,8)
+    local function set(x)
+        local ratio=math.clamp((x-track.AbsolutePosition.X)/math.max(1,track.AbsoluteSize.X),0,1)
+        local v=math.clamp(min+math.round((ratio*(max-min))/step)*step,min,max)
+        fill.Size=UDim2.new((v-min)/(max-min),0,1,0)
+        label.Text=title .. &quot;  &quot; .. tostring(math.round(v*100)/100)
+        callback(v)
+    end
+    -- Input connections belong to the GUI instance, avoiding global drag listeners.
+    track.InputBegan:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then set(i.Position.X) end
+    end)
+    track.InputChanged:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseMovement or i.UserInputType==Enum.UserInputType.Touch then
+            local input=game:GetService(&quot;UserInputService&quot;)
+            if input:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) or i.UserInputType==Enum.UserInputType.Touch then set(i.Position.X) end
+        end
+    end)
+end
+return UI
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX37"><Properties><string name="Name">MainWindow</string><ProtectedString name="Source">--!nonstrict
+local Window={}
+Window.__index=Window
+function Window.new(c,load,scopeFactory)
+    local self=setmetatable({c=c,load=load,scope=scopeFactory.new(),page=c.config.data.ui.defaultPage,visible=true,drag=nil},Window)
+    local dictionary=load(&quot;data/Translations&quot;)[c.config.data.language]
+    local ui=load(&quot;ui/Components&quot;).new(load(&quot;ui/Theme&quot;).get(c.config.data.theme),c.runtime.services.TweenService,function() return not c.config.data.ui.animations end,dictionary)
+    self.ui=ui
+    local playerGui=c.runtime.player and c.runtime.player:FindFirstChildOfClass(&quot;PlayerGui&quot;)
+    assert(playerGui,&quot;PlayerGui unavailable&quot;)
+    local gui=ui:New(&quot;ScreenGui&quot;,{Name=&quot;AZVA_Fish_It&quot;,ResetOnSpawn=false,IgnoreGuiInset=false,ZIndexBehavior=Enum.ZIndexBehavior.Global},playerGui)
+    self.gui=gui
+    local window=ui:New(&quot;Frame&quot;,{Name=&quot;Window&quot;,BackgroundColor3=ui.t.bg,AnchorPoint=Vector2.new(0.5,0.5),
+        Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromOffset(900,620),ClipsDescendants=true},gui)
+    self.window=window; ui:Round(window,16); ui:Border(window)
+    local scale=ui:New(&quot;UIScale&quot;,{Scale=1},window); self.scale=scale
+    local restore=ui:Button(gui,&quot;AZVA  ◈&quot;,function() self:SetVisible(true) end,true)
+    restore.AnchorPoint=Vector2.new(1,0); restore.Position=UDim2.new(1,-16,0,12); restore.Size=UDim2.fromOffset(90,34); restore.Visible=false
+    self.restore=restore
+    local input=c.runtime.services.UserInputService
+    local function resize()
+        local camera=workspace.CurrentCamera
+        local size=camera and camera.ViewportSize or Vector2.new(1000,700)
+        local narrow=size.X&lt;760
+        local changed=self.narrow~=narrow
+        self.narrow=narrow
+        if narrow then
+            scale.Scale=c.config.data.ui.scale
+            window.Size=UDim2.fromOffset(math.max(280,(size.X-16)/scale.Scale),math.max(300,(size.Y-24)/scale.Scale))
+        else
+            window.Size=UDim2.fromOffset(900,620)
+            scale.Scale=math.min(c.config.data.ui.scale,math.max(0.3,math.min((size.X-20)/900,(size.Y-30)/620)))
+        end
+        if changed then window.Position=UDim2.fromScale(0.5,0.5) end
+        window.BackgroundTransparency=c.config.data.ui.transparency
+        if changed and self.shell then self:Render() end
+    end
+    resize()
+    self.scope:Add(c.runtime.services.RunService.Heartbeat:Connect(function()
+        local camera=workspace.CurrentCamera
+        local size=camera and camera.ViewportSize or Vector2.zero
+        if self.lastSize~=size or self.lastScale~=c.config.data.ui.scale or self.lastTransparency~=c.config.data.ui.transparency then
+            self.lastSize=size; self.lastScale=c.config.data.ui.scale; self.lastTransparency=c.config.data.ui.transparency; resize()
+        end
+    end))
+    self.scope:Add(input.InputChanged:Connect(function(i)
+        if self.drag and (i.UserInputType==Enum.UserInputType.MouseMovement or i.UserInputType==Enum.UserInputType.Touch) then
+            local delta=Vector2.new(i.Position.X,i.Position.Y)-self.drag.start
+            local p=self.drag.position
+            window.Position=UDim2.new(p.X.Scale,p.X.Offset+delta.X,p.Y.Scale,p.Y.Offset+delta.Y)
+        end
+    end))
+    self.scope:Add(input.InputEnded:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then self.drag=nil end
+    end))
+    self.scope:Add(input.InputBegan:Connect(function(i)
+        if i.KeyCode==Enum.KeyCode.Escape and self.closeModal then self.closeModal(); self.closeModal=nil end
+    end))
+    load(&quot;ui/Notifications&quot;).attach(ui,gui,self.scope,c.bus,c.config)
+    self:Render()
+    self:SetVisible(c.config.data.ui.startup)
+    return self
+end
+function Window:SetVisible(v)
+    self.visible=v; self.window.Visible=v; self.restore.Visible=not v
+    if not v and self.closeModal then self.closeModal(); self.closeModal=nil end
+end
+function Window:Navigate(page)
+    self.page=page; self:SetVisible(true); self:Render()
+end
+function Window:Modal(title,description,actions)
+    if self.closeModal then self.closeModal() end
+    local close=self.load(&quot;ui/Modal&quot;).show(self.ui,self.gui,title,description,actions)
+    self.closeModal=close
+    return close
+end
+function Window:Edit(title,value,callback,readonly)
+    if self.closeModal then self.closeModal() end
+    local ui=self.ui
+    local overlay=ui:New(&quot;Frame&quot;,{BackgroundColor3=Color3.new(0,0,0),BackgroundTransparency=0.35,Size=UDim2.fromScale(1,1),ZIndex=20},self.gui)
+    local panel=ui:New(&quot;Frame&quot;,{BackgroundColor3=ui.t.card,AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromOffset(440,230),ZIndex=21},overlay)
+    ui:Round(panel,12); ui:Border(panel); ui:Pad(panel,14); ui:List(panel,false,9)
+    local label=ui:Label(panel,title,17,nil,true); label.ZIndex=22
+    local box=ui:New(&quot;TextBox&quot;,{Text=value,TextEditable=not readonly,MultiLine=true,ClearTextOnFocus=false,TextWrapped=true,
+        TextXAlignment=Enum.TextXAlignment.Left,TextYAlignment=Enum.TextYAlignment.Top,TextColor3=ui.t.text,
+        BackgroundColor3=ui.t.bg,Font=Enum.Font.Code,TextSize=13,Size=UDim2.new(1,0,0,110),ZIndex=22},panel)
+    ui:Round(box,8)
+    local function close() if overlay.Parent then overlay:Destroy() end; self.closeModal=nil end
+    self.closeModal=close
+    local b=ui:Button(panel,readonly and &quot;Done&quot; or &quot;Apply&quot;,function() local text=box.Text; close(); if not readonly then callback(text) end end,true)
+    b.ZIndex=22; b.Size=UDim2.new(1,0,0,32)
+    local cancel=ui:Button(panel,&quot;Cancel&quot;,close); cancel.ZIndex=22; cancel.Size=UDim2.new(1,0,0,30)
+end
+function Window:Search()
+    if self.closeModal then self.closeModal() end
+    local ui=self.ui
+    local overlay=ui:New(&quot;Frame&quot;,{BackgroundColor3=Color3.new(0,0,0),BackgroundTransparency=0.35,Size=UDim2.fromScale(1,1),ZIndex=20},self.gui)
+    local panel=ui:New(&quot;Frame&quot;,{BackgroundColor3=ui.t.card,AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromOffset(360,430),ZIndex=21},overlay)
+    ui:Round(panel,12); ui:Pad(panel,14); ui:List(panel,false,5)
+    local box=ui:New(&quot;TextBox&quot;,{Text=&quot;&quot;,PlaceholderText=&quot;Search pages&quot;,TextColor3=ui.t.text,PlaceholderColor3=ui.t.muted,
+        BackgroundColor3=ui.t.bg,Font=Enum.Font.Gotham,TextSize=14,Size=UDim2.new(1,0,0,34),ZIndex=22},panel)
+    ui:Round(box,8)
+    local buttons={}
+    local function close() if overlay.Parent then overlay:Destroy() end; self.closeModal=nil end
+    self.closeModal=close
+    for _,page in ipairs(self.load(&quot;ui/Sidebar&quot;).pages) do
+        local b=ui:Button(panel,page,function() close(); self:Navigate(page) end)
+        b.ZIndex=22; b.Size=UDim2.new(1,0,0,30); buttons[page]=b
+    end
+    local b=ui:Button(panel,&quot;Close&quot;,close); b.ZIndex=22; b.Size=UDim2.new(1,0,0,30)
+    box:GetPropertyChangedSignal(&quot;Text&quot;):Connect(function()
+        for page,button in pairs(buttons) do
+            button.Visible=string.find(string.lower(page),string.lower(box.Text),1,true)~=nil
+                or string.find(string.lower(ui:Translate(page)),string.lower(box.Text),1,true)~=nil
+        end
+    end)
+    box:CaptureFocus()
+end
+function Window:Console()
+    if self.closeModal then self.closeModal() end
+    local ui,c=self.ui,self.c
+    local overlay=ui:New(&quot;Frame&quot;,{BackgroundColor3=Color3.new(0,0,0),BackgroundTransparency=0.35,Size=UDim2.fromScale(1,1),ZIndex=20},self.gui)
+    local panel=ui:New(&quot;Frame&quot;,{BackgroundColor3=ui.t.card,AnchorPoint=Vector2.new(0.5,0.5),
+        Position=UDim2.fromScale(0.5,0.5),Size=UDim2.new(0.85,0,0.75,0),ZIndex=21},overlay)
+    ui:Round(panel,12); ui:Border(panel); ui:Pad(panel,12)
+    local title=ui:Label(panel,&quot;Activity console&quot;,17,nil,true); title.ZIndex=22
+    local row=ui:New(&quot;Frame&quot;,{BackgroundTransparency=1,Position=UDim2.fromOffset(0,31),Size=UDim2.new(1,0,0,34),ZIndex=22},panel)
+    ui:List(row,true,4)
+    local scroll=ui:New(&quot;ScrollingFrame&quot;,{BackgroundColor3=ui.t.bg,BorderSizePixel=0,Position=UDim2.fromOffset(0,72),
+        Size=UDim2.new(1,0,1,-112),CanvasSize=UDim2.new(),AutomaticCanvasSize=Enum.AutomaticSize.Y,ScrollBarThickness=4,ZIndex=22},panel)
+    ui:Pad(scroll,7)
+    ui:List(scroll,false,3)
+    local filter=&quot;All&quot;
+    local function draw()
+        for _,obj in ipairs(scroll:GetChildren()) do if obj:IsA(&quot;TextLabel&quot;) then obj:Destroy() end end
+        for _,entry in ipairs(c.logger.entries) do
+            if filter==&quot;All&quot; or entry.level==filter then
+                local l=ui:Label(scroll,os.date(&quot;%H:%M:%S&quot;,entry.time)..&quot;  [&quot;..entry.level..&quot;]  &quot;..entry.source..&quot;  ·  &quot;..entry.message,12,ui.t[entry.level==&quot;ERROR&quot; and &quot;error&quot; or entry.level==&quot;WARNING&quot; and &quot;warning&quot; or &quot;text&quot;])
+                l.TextWrapped=true; l.AutomaticSize=Enum.AutomaticSize.Y; l.ZIndex=23
+            end
+        end
+    end
+    for _,entry in ipairs({{&quot;All&quot;,&quot;All&quot;},{&quot;Info&quot;,&quot;INFO&quot;},{&quot;OK&quot;,&quot;SUCCESS&quot;},{&quot;Error&quot;,&quot;ERROR&quot;},{&quot;Warn&quot;,&quot;WARNING&quot;},{&quot;Debug&quot;,&quot;DEBUG&quot;}}) do
+        local b=ui:Button(row,entry[1],function() filter=entry[2]; draw() end)
+        b.Size=UDim2.fromOffset(self.narrow and 44 or 75,30); b.ZIndex=23
+    end
+    local connection=c.bus:On(&quot;log&quot;,draw)
+    local function close()
+        connection()
+        if overlay.Parent then overlay:Destroy() end
+        self.closeModal=nil
+    end
+    self.closeModal=close
+    local b=ui:Button(panel,&quot;Close&quot;,close)
+    b.Position=UDim2.new(1,-90,1,-32); b.Size=UDim2.fromOffset(90,30); b.ZIndex=23
+    draw()
+end
+function Window:Render()
+    if self.shell then self.shell:Destroy() end
+    local ui,c=self.ui,self.c
+    local shell=ui:New(&quot;Frame&quot;,{BackgroundTransparency=1,Size=UDim2.fromScale(1,1)},self.window)
+    self.shell=shell
+    local side=self.load(&quot;ui/Sidebar&quot;).build(ui,shell,self.narrow or c.config.data.ui.sidebarCollapsed,self.page,
+        function(page) self:Navigate(page) end,function() c.config:Set(&quot;ui.sidebarCollapsed&quot;,not c.config.data.ui.sidebarCollapsed); self:Render() end)
+    local width=side.Size.X.Offset
+    local main=ui:New(&quot;Frame&quot;,{BackgroundTransparency=1,Position=UDim2.fromOffset(width,0),Size=UDim2.new(1,-width,1,0)},shell)
+    local bar=self.load(&quot;ui/Topbar&quot;).build(ui,main,self.page,{
+        search=function() self:Search() end,
+        notifications=function()
+            local lines={}
+            for i,e in ipairs(c.logger.entries) do if i&gt;8 then break end; table.insert(lines,os.date(&quot;%H:%M:%S&quot;,e.time) .. &quot;  &quot; .. e.message) end
+            self:Modal(&quot;Recent activity&quot;,#lines&gt;0 and table.concat(lines,&quot;\n&quot;) or &quot;No activity&quot;)
+        end,
+        minimize=function() self:SetVisible(false) end,
+        close=function() self:Modal(&quot;Close hub&quot;,&quot;Stop all modules and close AZVA Fish It?&quot;,{{text=&quot;Close hub&quot;,run=function() c.destroy() end,primary=true}}) end,
+    },self.narrow)
+    bar.InputBegan:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
+            self.drag={start=Vector2.new(i.Position.X,i.Position.Y),position=self.window.Position}
+        end
+    end)
+    local scroll=ui:New(&quot;ScrollingFrame&quot;,{BackgroundTransparency=1,BorderSizePixel=0,Position=UDim2.fromOffset(0,48),
+        Size=UDim2.new(1,0,1,-72),CanvasSize=UDim2.new(),AutomaticCanvasSize=Enum.AutomaticSize.Y,
+        ScrollBarThickness=4,ScrollBarImageColor3=ui.t.primary},main)
+    ui:Pad(scroll,c.config.data.ui.compact and 12 or 18); ui:List(scroll,false,c.config.data.ui.compact and 8 or 13)
+    local footer=ui:Label(main,&quot;  AZVA  /  LOCAL SESSION     •     &quot; .. c.gameStatus,10,ui.t.muted)
+    footer.Position=UDim2.new(0,0,1,-24); footer.Size=UDim2.new(1,0,0,24)
+    local kit=self.load(&quot;ui/PageKit&quot;).new(ui,scroll,c)
+    kit.narrow=self.narrow
+    self.kit=kit
+    local id=self.page==&quot;Fish Filter&quot; and &quot;FishFilter&quot; or self.page
+    local ok,err=pcall(function() self.load(&quot;ui/Pages/&quot;..id)(kit) end)
+    self.lastRenderOK=ok
+    if not ok then c.logger:Write(&quot;ERROR&quot;,&quot;UI&quot;,&quot;Page failed to render&quot;); kit:Text(scroll,&quot;Page unavailable. Check the activity log.&quot;) end
+end
+function Window:Refresh() self:Render() end
+function Window:Tick() if self.visible and self.kit then self.kit:Refresh() end end
+function Window:Destroy()
+    if self.closeModal then self.closeModal(); self.closeModal=nil end
+    self.scope:Clean()
+    if self.gui then self.gui:Destroy() end
+end
+return Window
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX38"><Properties><string name="Name">Modal</string><ProtectedString name="Source">--!nonstrict
+local Modal = {}
+function Modal.show(ui,root,title,description,actions)
+    local overlay=ui:New(&quot;TextButton&quot;,{Text=&quot;&quot;,AutoButtonColor=false,BackgroundColor3=Color3.new(0,0,0),
+        BackgroundTransparency=0.35,Size=UDim2.fromScale(1,1),ZIndex=20},root)
+    local panel=ui:New(&quot;Frame&quot;,{BackgroundColor3=ui.t.card,AnchorPoint=Vector2.new(0.5,0.5),
+        Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromOffset(390,0),AutomaticSize=Enum.AutomaticSize.Y,ZIndex=21},overlay)
+    ui:Round(panel,14); ui:Border(panel); ui:Pad(panel,18); ui:List(panel,false,10)
+    local heading=ui:Label(panel,title,18,nil,true); heading.ZIndex=22
+    local detail=ui:Label(panel,description,13,ui.t.muted); detail.TextWrapped=true; detail.AutomaticSize=Enum.AutomaticSize.Y; detail.ZIndex=22
+    local function close() if overlay.Parent then overlay:Destroy() end end
+    for _,action in ipairs(actions or {}) do
+        local b=ui:Button(panel,action.text,function() close(); if action.run then action.run() end end,action.primary)
+        b.Size=UDim2.new(1,0,0,34); b.ZIndex=22
+    end
+    local cancel=ui:Button(panel,&quot;Close&quot;,close); cancel.Size=UDim2.new(1,0,0,32); cancel.ZIndex=22
+    return close
+end
+return Modal
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX39"><Properties><string name="Name">Notifications</string><ProtectedString name="Source">--!nonstrict
+local N = {}
+function N.attach(ui,root,scope,bus,config)
+    local sound=Instance.new(&quot;Sound&quot;)
+    sound.SoundId=&quot;rbxasset://sounds/electronicpingshort.wav&quot;
+    sound.Volume=0.35
+    sound.Parent=game:GetService(&quot;SoundService&quot;)
+    scope:Add(function() sound:Destroy() end)
+    local holder=ui:New(&quot;Frame&quot;,{BackgroundTransparency=1,AnchorPoint=Vector2.new(1,1),
+        Position=UDim2.new(1,-14,1,-14),Size=UDim2.fromOffset(260,0),AutomaticSize=Enum.AutomaticSize.Y,ZIndex=15},root)
+    ui:List(holder,false,6)
+    scope:Add(bus:On(&quot;toast&quot;,function(message,level)
+        if config.data.notifications.sound then sound:Play() end
+        if config.data.ui.notificationPosition==&quot;TopRight&quot; then
+            holder.AnchorPoint=Vector2.new(1,0); holder.Position=UDim2.new(1,-14,0,55)
+        else holder.AnchorPoint=Vector2.new(1,1); holder.Position=UDim2.new(1,-14,1,-14) end
+        local card=ui:Card(holder); card.Size=UDim2.new(1,0,0,45); card.ZIndex=16
+        local label=ui:Label(card,message,12,ui.t[level] or ui.t.text,true)
+        label.Position=UDim2.fromOffset(10,0); label.Size=UDim2.new(1,-20,1,0); label.TextWrapped=true; label.ZIndex=17
+        task.delay(4,function() if card.Parent then card:Destroy() end end)
+    end))
+end
+return N
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX40"><Properties><string name="Name">PageKit</string><ProtectedString name="Source">--!nonstrict
+local Kit={}
+Kit.__index=Kit
+function Kit.new(ui,body,context)
+    return setmetatable({ui=ui,body=body,c=context,bindings={}},Kit)
+end
+function Kit:Intro(title,subtitle)
+    self.ui:Label(self.body,title,24,nil,true)
+    local l=self.ui:Label(self.body,subtitle,13,self.ui.t.muted)
+    l.TextWrapped=true; l.AutomaticSize=Enum.AutomaticSize.Y
+end
+function Kit:Section(title)
+    local f=self.ui:Card(self.body)
+    f.AutomaticSize=Enum.AutomaticSize.Y; f.Size=UDim2.new(1,0,0,0)
+    self.ui:Pad(f,14); self.ui:List(f,false,8)
+    self.ui:Label(f,title,16,self.ui.t.secondary,true)
+    return f
+end
+function Kit:Text(parent,text,color)
+    local l=self.ui:Label(parent,text,13,color or self.ui.t.muted)
+    l.TextWrapped=true; l.AutomaticSize=Enum.AutomaticSize.Y
+    return l
+end
+function Kit:Bind(parent,fn)
+    local l=self:Text(parent,fn())
+    table.insert(self.bindings,function() l.Text=self.ui:Translate(fn()) end)
+    return l
+end
+function Kit:Refresh()
+    for _,fn in ipairs(self.bindings) do local ok,err=pcall(fn); if not ok then warn(&quot;AZVA view: &quot;..tostring(err)) end end
+end
+function Kit:Row(parent)
+    local f=self.ui:New(&quot;Frame&quot;,{BackgroundTransparency=1,Size=UDim2.new(1,0,0,36),AutomaticSize=Enum.AutomaticSize.Y},parent)
+    local layout=self.ui:List(f,true,7)
+    layout.Wraps=true
+    return f
+end
+function Kit:Button(parent,text,fn,accent)
+    local b=self.ui:Button(parent,text,function()
+        local ok,err=pcall(fn)
+        if not ok then self.c.logger:Write(&quot;ERROR&quot;,&quot;UI&quot;,&quot;Action failed&quot;); self.c.notify:Show(&quot;Action failed&quot;,&quot;error&quot;) end
+    end,accent)
+    b.Size=UDim2.fromOffset(math.clamp(#text*8+24,75,180),34)
+    return b
+end
+function Kit:Toggle(parent,title,path,after)
+    return self.ui:Toggle(parent,title,self:Get(path),function(v)
+        self.c.config:Set(path,v)
+        if after then after(v) end
+    end)
+end
+function Kit:Get(path)
+    local v=self.c.config.data
+    for _,key in ipairs(string.split(path,&quot;.&quot;)) do v=v[key] end
+    return v
+end
+function Kit:Slider(parent,title,path,min,max,step)
+    self.ui:Slider(parent,title,self:Get(path),min,max,step,function(v) self.c.config:Set(path,v) end)
+end
+function Kit:Input(parent,placeholder,path)
+    return self.ui:Input(parent,placeholder,self:Get(path),function(v) self.c.config:Set(path,v) end)
+end
+function Kit:Select(parent,title,values,current,fn)
+    self:Text(parent,title)
+    local row=self:Row(parent)
+    self:Button(row,current .. &quot;  ▾&quot;,function()
+        local actions={}
+        for _,v in ipairs(values) do table.insert(actions,{text=v,run=function() fn(v); self.c.refresh() end,primary=v==current}) end
+        self.c.modal(title,&quot;Choose an option&quot;,actions)
+    end)
+end
+function Kit:Module(parent,name)
+    local m=self.c.manager.modules[name]
+    self.ui:Toggle(parent,name,m.Enabled,function(v)
+        if v then self.c.manager:Start(name) else self.c.manager:Stop(name) end
+        if m.Enabled ~= v then self.c.refresh() end
+    end)
+end
+function Kit:ListRecords(parent,fn,empty)
+    self:Bind(parent,function()
+        local lines=fn()
+        return #lines &gt; 0 and table.concat(lines,&quot;\n&quot;) or empty
+    end)
+end
+return Kit
+</ProtectedString></Properties></Item><Item class="Folder" referent="RBX50"><Properties><string name="Name">Pages</string></Properties><Item class="ModuleScript" referent="RBX41"><Properties><string name="Name">Dashboard</string><ProtectedString name="Source">--!nonstrict
+return function(k)
+    local c=k.c
+    local hero=k.ui:New(&quot;Frame&quot;,{BackgroundColor3=k.ui.t.primary,Size=UDim2.new(1,0,0,88)},k.body)
+    k.ui:Round(hero,14); k.ui:Pad(hero,14)
+    k.ui:New(&quot;UIGradient&quot;,{Color=ColorSequence.new(k.ui.t.primary,k.ui.t.bg),Rotation=12},hero)
+    k.ui:Label(hero,&quot;AZVA  /  FISH IT&quot;,21,k.ui.t.text,true)
+    local tag=k.ui:Label(hero,&quot;UTILITY HUB     •     CLIENT SESSION&quot;,11,k.ui.t.text,true)
+    tag.Position=UDim2.fromOffset(0,32)
+    k:Intro(&quot;Dashboard&quot;,&quot;Live session overview  /  AZVA Fish It&quot;)
+    local overview=k:Section(&quot;Session overview&quot;)
+    local grid=k.ui:New(&quot;Frame&quot;,{BackgroundTransparency=1,Size=UDim2.new(1,0,0,k.narrow and 234 or 150)},overview)
+    k.ui:New(&quot;UIGridLayout&quot;,{CellSize=UDim2.new(k.narrow and 1/2 or 1/3,-6,0,70),CellPadding=UDim2.fromOffset(8,8),SortOrder=Enum.SortOrder.LayoutOrder},grid)
+    local cards={
+        {&quot;Runtime&quot;,function() return c.runtime.capabilities.UI end},
+        {&quot;Game&quot;,function() return c.gameStatus end},
+        {&quot;Session&quot;,function() local s=math.floor(os.clock()-c.started); return string.format(&quot;%02d:%02d:%02d&quot;,s/3600,s/60%60,s%60) end},
+        {&quot;Active modules&quot;,function() return tostring(c.manager:Count()) end},
+        {&quot;Catch events&quot;,function() return tostring(c.data.catchCount) end},
+        {&quot;Detected events&quot;,function() return tostring(c.data.eventCount) end},
+    }
+    for i,entry in ipairs(cards) do
+        local f=k.ui:Card(grid); f.LayoutOrder=i; k.ui:Pad(f,8); k.ui:List(f,false,1)
+        k.ui:Label(f,entry[1],11,k.ui.t.muted)
+        local l=k.ui:Label(f,entry[2](),15,k.ui.t.text,true); l.TextTruncate=Enum.TextTruncate.AtEnd
+        table.insert(k.bindings,function() l.Text=entry[2]() end)
+    end
+    local quick=k:Section(&quot;Quick actions&quot;)
+    local row=k:Row(quick)
+    for _,name in ipairs({&quot;Fishing&quot;,&quot;Fish Filter&quot;,&quot;Events&quot;,&quot;Settings&quot;}) do k:Button(row,name,function() c.navigate(name) end) end
+    local row2=k:Row(quick)
+    k:Button(row2,&quot;Stop all&quot;,function() c.stopAll() end)
+    k:Button(row2,&quot;Reload UI&quot;,function() c.reload() end)
+    local status=k:Section(&quot;System status&quot;)
+    for name,value in pairs(c.runtime.capabilities) do k:Text(status,name .. &quot;  ·  &quot; .. value) end
+    k:Bind(status,function() return &quot;Errors  ·  &quot; .. c.logger.errors end)
+    local log=k:Section(&quot;Recent activity&quot;)
+    k:ListRecords(log,function()
+        local out={}
+        for i,e in ipairs(c.logger.entries) do
+            if i&gt;12 then break end
+            table.insert(out,os.date(&quot;%H:%M:%S&quot;,e.time) .. &quot;  [&quot; .. e.level .. &quot;]  &quot; .. e.source .. &quot;  ·  &quot; .. e.message)
+        end
+        return out
+    end,&quot;No activity recorded.&quot;)
+    k:Button(log,&quot;Clear log&quot;,function() c.logger:Clear() end)
+    k:Button(log,&quot;Open console&quot;,function() c.console() end)
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX42"><Properties><string name="Name">Events</string><ProtectedString name="Source">--!nonstrict
+return function(k)
+    local c=k.c
+    k:Intro(&quot;Events&quot;,&quot;Monitor observed events and configure local reminders.&quot;)
+    local s=k:Section(&quot;Event monitor&quot;)
+    k:Module(s,&quot;EventMonitor&quot;)
+    k:Toggle(s,&quot;Event notifications&quot;,&quot;notifications.eventAlerts&quot;)
+    k:Slider(s,&quot;Alert cooldown (s)&quot;,&quot;notifications.cooldown&quot;,0,300,5)
+    k:Toggle(s,&quot;End-of-event reminders&quot;,&quot;reminders.enabled&quot;)
+    k:Slider(s,&quot;Reminder before end (s)&quot;,&quot;reminders.seconds&quot;,5,300,5)
+    local prefs=k:Section(&quot;Event reminders&quot;)
+    for key,title in pairs({pirateChest=&quot;Pirate Chest&quot;,lochNess=&quot;Loch Ness&quot;,totem=&quot;Totem events&quot;,weather=&quot;Weather events&quot;,special=&quot;Special events&quot;}) do
+        k:Toggle(prefs,title,&quot;events.&quot;..key)
+    end
+    local auto=k:Section(&quot;Official event automation&quot;)
+    local providers={spawnTotem=&quot;spawnTotem&quot;,claimChest=&quot;claimPirateChest&quot;,lochNess=&quot;lochNess&quot;}
+    for key,title in pairs({spawnTotem=&quot;Spawn totem&quot;,claimChest=&quot;Claim pirate chest&quot;,lochNess=&quot;Loch Ness event&quot;}) do
+        k:Toggle(auto,title,&quot;automation.&quot;..key)
+        k:Text(auto,title..&quot;  ·  &quot;..(c.actions:Has(providers[key]) and &quot;Available&quot; or &quot;Unsupported&quot;))
+    end
+    k:Slider(auto,&quot;Totem interval (s)&quot;,&quot;automation.totemInterval&quot;,60,3600,30)
+    k:Bind(auto,function() return &quot;Automation  ·  &quot;..(c.manager.modules.GameAutomation.Enabled and &quot;Running&quot; or &quot;Stopped&quot;) end)
+    k:Button(k:Row(auto),&quot;Enable automation&quot;,function()
+        local cfg=c.config.data.automation
+        if not (cfg.spawnTotem or cfg.claimChest or cfg.lochNess) then c.notify:Show(&quot;Select an action first&quot;,&quot;warning&quot;); return end
+        for key,action in pairs(providers) do
+            if cfg[key] and not c.actions:Has(action) then c.notify:Show(&quot;Selected action unavailable&quot;,&quot;warning&quot;); return end
+        end
+        c.confirm(&quot;Enable automation&quot;,&quot;Authorize the selected game actions for this session? Totems use the configured interval and may consume game resources. Event actions run when detected.&quot;,function()
+            c.manager:Start(&quot;GameAutomation&quot;); c.refresh()
+        end)
+    end,true)
+    k:Button(k:Row(auto),&quot;Stop automation&quot;,function() c.manager:Stop(&quot;GameAutomation&quot;); c.refresh() end)
+    k:ListRecords(s,function()
+        local out={}
+        for _,e in pairs(c.state.data.activeEvents) do
+            table.insert(out,e.name .. &quot;  ·  Active&quot; .. (e.endsAt and (&quot;  ·  &quot; .. math.max(0,e.endsAt-os.time()) .. &quot;s&quot;) or &quot;&quot;))
+        end
+        return out
+    end,&quot;No active events observed.&quot;)
+    local h=k:Section(&quot;Event history&quot;)
+    k:ListRecords(h,function()
+        local out={}
+        for i,e in ipairs(c.state.data.events) do
+            if i&gt;25 then break end
+            table.insert(out,os.date(&quot;%H:%M:%S&quot;,e.time) .. &quot;  ·  &quot; .. e.name .. (e.active and &quot; started&quot; or &quot; ended&quot;))
+        end
+        return out
+    end,&quot;No events recorded.&quot;)
+    k:Text(h,&quot;Automation requires explicitly registered game-owned actions.&quot;)
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX43"><Properties><string name="Name">FishFilter</string><ProtectedString name="Source">--!nonstrict
+return function(k)
+    local c=k.c
+    k:Intro(&quot;Fish Filter&quot;,&quot;Search observed catches and manage your favorites.&quot;)
+    local f=k:Section(&quot;Filter settings&quot;)
+    k:Text(f,&quot;Name contains&quot;); k:Input(f,&quot;Fish name&quot;,&quot;filter.name&quot;)
+    if #c.state.data.rarityOrder&gt;0 then
+        local values={&quot;Any&quot;}
+        for _,rarity in ipairs(c.state.data.rarityOrder) do table.insert(values,rarity) end
+        k:Select(f,&quot;Rarity&quot;,values,c.config.data.filter.rarity~=&quot;&quot; and c.config.data.filter.rarity or &quot;Any&quot;,function(v)
+            c.config:Set(&quot;filter.rarity&quot;,v==&quot;Any&quot; and &quot;&quot; or v)
+        end)
+    else k:Text(f,&quot;Rarity&quot;); k:Input(f,&quot;Any rarity&quot;,&quot;filter.rarity&quot;) end
+    k:Text(f,&quot;Mutation&quot;); k:Input(f,&quot;Any mutation&quot;,&quot;filter.mutation&quot;)
+    k:Text(f,&quot;Collection&quot;); k:Input(f,&quot;Any collection&quot;,&quot;filter.collection&quot;)
+    k:Slider(f,&quot;Minimum size&quot;,&quot;filter.minSize&quot;,0,1000,1)
+    k:Toggle(f,&quot;Favorites only&quot;,&quot;filter.favoritesOnly&quot;)
+    local history=k:Section(&quot;Catch history&quot;)
+    k:ListRecords(history,function()
+        local out={}
+        for _,e in ipairs(c.state.data.catches) do
+            if c.library:Matches(e) then table.insert(out,os.date(&quot;%H:%M:%S&quot;,e.time) .. &quot;  ·  &quot; .. e.name .. &quot;  /  &quot; .. e.rarity .. &quot;  /  &quot; .. e.mutation .. &quot;  /  &quot; .. tostring(e.size or &quot;—&quot;)) end
+            if #out&gt;=30 then break end
+        end
+        return out
+    end,&quot;No matching observed catches.&quot;)
+    k:Bind(history,function()
+        local min,max=nil,nil
+        for _,e in ipairs(c.state.data.catches) do
+            if e.size then min=math.min(min or e.size,e.size); max=math.max(max or e.size,e.size) end
+        end
+        return &quot;Size range  ·  &quot; .. tostring(min or &quot;—&quot;) .. &quot; / &quot; .. tostring(max or &quot;—&quot;)
+    end)
+    local fav=k:Section(&quot;Favorites&quot;)
+    local box=k.ui:Input(fav,&quot;Fish name&quot;,&quot;&quot;,function() end)
+    local row=k:Row(fav)
+    k:Button(row,&quot;Add favorite&quot;,function()
+        if c.library:AddFavorite(box.Text) then c.notify:Show(&quot;Favorite added&quot;,&quot;success&quot;) end
+    end,true)
+    k:Button(row,&quot;Remove&quot;,function() c.library:RemoveFavorite(box.Text) end)
+    k:Button(row,&quot;Sort A–Z&quot;,function() table.sort(c.config.data.favorites) end)
+    k:Bind(fav,function() return table.concat(c.config.data.favorites,&quot;, &quot;) ~= &quot;&quot; and table.concat(c.config.data.favorites,&quot;, &quot;) or &quot;No favorites saved.&quot; end)
+    local collection=k:Section(&quot;Collection tracker&quot;)
+    local query=&quot;&quot;
+    k.ui:Input(collection,&quot;Search collection&quot;,&quot;&quot;,function(v) query=string.lower(v) end)
+    k:Bind(collection,function()
+        local total,seen=0,0
+        for _,fish in ipairs(c.state.data.fishCatalog) do
+            total+=1
+            if c.state.data.collectionSeen[string.lower(fish.name)] then seen+=1 end
+        end
+        return total&gt;0 and (&quot;Observed collection  ·  &quot;..seen..&quot; / &quot;..total) or &quot;No authorized fish catalog available.&quot;
+    end)
+    k:ListRecords(collection,function()
+        local out={}
+        for _,fish in ipairs(c.state.data.fishCatalog) do
+            local key=string.lower(fish.name)
+            if string.find(key,query,1,true) then
+                local range=c.state.data.sizeRanges[key]
+                table.insert(out,fish.name..&quot;  ·  &quot;..(c.state.data.collectionSeen[key] and &quot;Seen&quot; or &quot;Unseen&quot;)..
+                    (range and (&quot;  ·  Size &quot;..range.min..&quot;–&quot;..range.max) or &quot;&quot;))
+            end
+            if #out&gt;=50 then break end
+        end
+        return out
+    end,&quot;No matching catalog entries.&quot;)
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX44"><Properties><string name="Name">Fishing</string><ProtectedString name="Source">--!nonstrict
+return function(k)
+    local c=k.c
+    k:Intro(&quot;Fishing&quot;,&quot;Observe authorized fishing activity and session changes.&quot;)
+    local s=k:Section(&quot;Fishing monitor&quot;)
+    local controls=k:Section(&quot;Official fishing controls&quot;)
+    k:Bind(controls,function()
+        return c.actions:Has(&quot;startFishing&quot;) and c.actions:Has(&quot;stopFishing&quot;) and &quot;Official controls available.&quot; or &quot;Unsupported · Game-owned fishing controls required.&quot;
+    end)
+    local controlRow=k:Row(controls)
+    k:Button(controlRow,&quot;Start fishing&quot;,function()
+        if not c.actions:Has(&quot;startFishing&quot;) or not c.actions:Has(&quot;stopFishing&quot;) then c.notify:Show(&quot;Official controls unavailable&quot;,&quot;warning&quot;); return end
+        c.confirm(&quot;Start fishing&quot;,&quot;Start the game's authorized fishing mode for this session?&quot;,function()
+            c.manager:Start(&quot;FishingControl&quot;); c.refresh()
+        end)
+    end,true)
+    k:Button(controlRow,&quot;Stop fishing&quot;,function() c.manager:Stop(&quot;FishingControl&quot;); c.refresh() end)
+    k:Bind(controls,function() return &quot;Control  ·  &quot;..(c.manager.modules.FishingControl.Enabled and &quot;Running&quot; or &quot;Stopped&quot;) end)
+    k:Module(s,&quot;FishingMonitor&quot;)
+    k:Bind(s,function()
+        local m=c.manager.modules.FishingMonitor
+        return &quot;Status  ·  &quot; .. (m.Enabled and &quot;Monitoring&quot; or &quot;Stopped&quot;) .. &quot;\nActivity  ·  &quot; .. c.state.data.activity ..
+            &quot;\nSession timer  ·  &quot; .. m:Elapsed() .. &quot;s\nCatch events  ·  &quot; .. c.data.catchCount ..
+            &quot;\nLast activity  ·  &quot; .. (c.state.data.activityAt and (math.floor(os.clock()-c.state.data.activityAt)..&quot;s ago&quot;) or &quot;Unavailable&quot;)
+    end)
+    local perf=k:Section(&quot;Session performance&quot;)
+    k:Bind(perf,function()
+        local m=c.manager.modules.FishingMonitor
+        local elapsed=m:Elapsed()
+        return &quot;Observed catches  ·  &quot;..(m.catchCount or 0)..&quot;\nActivity changes  ·  &quot;..(m.activityCount or 0)..
+            &quot;\nCatches per minute  ·  &quot;..(elapsed&gt;0 and string.format(&quot;%.1f&quot;,(m.catchCount or 0)*60/elapsed) or &quot;—&quot;)
+    end)
+    local p=k:Section(&quot;Monitoring preset&quot;)
+    local presets=c.presets
+    k:Select(p,&quot;Preset&quot;,{&quot;Default&quot;,&quot;Casual&quot;,&quot;Performance&quot;,&quot;Custom&quot;},c.config.data.fishing.preset,function(v)
+        c.config:Set(&quot;fishing.preset&quot;,v)
+        if presets[v] then
+            c.config:Set(&quot;fishing.timeout&quot;,presets[v].timeout); c.config:Set(&quot;performance.monitorInterval&quot;,presets[v].interval)
+        end
+    end)
+    k.ui:Slider(p,&quot;Stuck timeout (s)&quot;,c.config.data.fishing.timeout,10,300,5,function(v)
+        c.config:Set(&quot;fishing.timeout&quot;,v); c.config:Set(&quot;fishing.preset&quot;,&quot;Custom&quot;)
+    end)
+    k:Slider(p,&quot;Detection interval (s)&quot;,&quot;performance.monitorInterval&quot;,1,30,1)
+    k:Toggle(p,&quot;Notify when activity is unchanged&quot;,&quot;fishing.notify&quot;)
+    k:Toggle(p,&quot;Stop monitor when stuck&quot;,&quot;fishing.autoStop&quot;)
+    local h=k:Section(&quot;Activity history&quot;)
+    k:ListRecords(h,function()
+        local out={}
+        for i,e in ipairs(c.manager.modules.FishingMonitor.history or {}) do
+            if i&gt;15 then break end
+            table.insert(out,os.date(&quot;%H:%M:%S&quot;,e.time) .. &quot;  ·  &quot; .. (e.name or &quot;Activity&quot;))
+        end
+        return out
+    end,&quot;No observed activity yet.&quot;)
+    k:Text(h,&quot;Instant Fishing Perfect, Stable Result and Blatant Mode · Unsupported. Result manipulation is excluded.&quot;)
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX45"><Properties><string name="Name">Settings</string><ProtectedString name="Source">--!nonstrict
+return function(k)
+    local c=k.c
+    k:Intro(&quot;Settings&quot;,&quot;Configure the interface, controls and local storage.&quot;)
+    local g=k:Section(&quot;General&quot;)
+    k:Select(g,&quot;Theme&quot;,{&quot;Purple&quot;,&quot;Blue&quot;},c.config.data.theme,function(v) c.config:Set(&quot;theme&quot;,v); c.reload() end)
+    k:Select(g,&quot;Default page&quot;,{&quot;Dashboard&quot;,&quot;Fishing&quot;,&quot;Fish Filter&quot;,&quot;Events&quot;,&quot;Teleport&quot;,&quot;Shop&quot;,&quot;Visual&quot;,&quot;Webhook&quot;,&quot;Settings&quot;},c.config.data.ui.defaultPage,function(v) c.config:Set(&quot;ui.defaultPage&quot;,v) end)
+    k:Toggle(g,&quot;Open on startup&quot;,&quot;ui.startup&quot;)
+    k:Select(g,&quot;Language&quot;,{&quot;English&quot;,&quot;Bahasa Indonesia&quot;},c.config.data.language==&quot;id&quot; and &quot;Bahasa Indonesia&quot; or &quot;English&quot;,function(v)
+        c.config:Set(&quot;language&quot;,v==&quot;English&quot; and &quot;en&quot; or &quot;id&quot;); c.reload()
+    end)
+    local ui=k:Section(&quot;Interface&quot;)
+    k:Slider(ui,&quot;UI scale&quot;,&quot;ui.scale&quot;,0.65,1.4,0.05)
+    k:Slider(ui,&quot;Window transparency&quot;,&quot;ui.transparency&quot;,0,0.5,0.05)
+    k:Toggle(ui,&quot;Collapsed sidebar&quot;,&quot;ui.sidebarCollapsed&quot;,function() c.refresh() end)
+    k:Toggle(ui,&quot;Compact spacing&quot;,&quot;ui.compact&quot;,function() c.refresh() end)
+    k:Toggle(ui,&quot;Animations&quot;,&quot;ui.animations&quot;)
+    k:Select(ui,&quot;Notification position&quot;,{&quot;BottomRight&quot;,&quot;TopRight&quot;},c.config.data.ui.notificationPosition,function(v) c.config:Set(&quot;ui.notificationPosition&quot;,v) end)
+    local keys=k:Section(&quot;Keybinds&quot;)
+    for key,title in pairs({toggleUI=&quot;Toggle UI&quot;,emergencyClose=&quot;Emergency close&quot;,dashboard=&quot;Quick dashboard&quot;,stopAll=&quot;Stop all modules&quot;}) do
+        k:Text(keys,title)
+        k:Select(keys,&quot;Key&quot;,{&quot;RightShift&quot;,&quot;LeftShift&quot;,&quot;End&quot;,&quot;F1&quot;,&quot;F2&quot;,&quot;F3&quot;,&quot;F4&quot;,&quot;F5&quot;,&quot;F6&quot;,&quot;F7&quot;,&quot;F8&quot;,&quot;Home&quot;,&quot;Insert&quot;},c.config.data.keybinds[key],function(v) c.config:Set(&quot;keybinds.&quot; .. key,v) end)
+    end
+    local n=k:Section(&quot;Notifications&quot;)
+    k:Toggle(n,&quot;Enable notifications&quot;,&quot;notifications.enabled&quot;)
+    k:Toggle(n,&quot;Notification sound&quot;,&quot;notifications.sound&quot;)
+    k:Toggle(n,&quot;Error alerts&quot;,&quot;notifications.errorAlerts&quot;)
+    k.ui:Toggle(n,&quot;Webhook alerts&quot;,c.config.data.webhook.enabled,c.setWebhook)
+    local perf=k:Section(&quot;Performance&quot;)
+    k:Slider(perf,&quot;Update interval (s)&quot;,&quot;performance.updateInterval&quot;,1,30,1)
+    k:Slider(perf,&quot;Monitoring frequency (s)&quot;,&quot;performance.monitorInterval&quot;,1,60,1)
+    k:Toggle(perf,&quot;Debug logging&quot;,&quot;performance.debug&quot;,function(v) c.logger.debug=v end)
+    local storage=k:Section(&quot;Configuration&quot;)
+    local row=k:Row(storage)
+    k:Button(row,&quot;Save&quot;,function()
+        local ok,msg=c.storage:Save(); c.notify:Show(msg or (ok and &quot;Saved&quot; or &quot;Failed&quot;),ok and &quot;success&quot; or &quot;warning&quot;)
+    end,true)
+    k:Button(row,&quot;Load&quot;,function()
+        local ok,msg=c.storage:Load(); c.notify:Show(ok and &quot;Configuration loaded&quot; or (msg or &quot;Load failed&quot;),ok and &quot;success&quot; or &quot;warning&quot;)
+        if ok then c.applyConfig() end
+    end)
+    k:Button(row,&quot;Reset&quot;,function()
+        c.confirm(&quot;Reset configuration&quot;,&quot;Restore default settings and clear saved favorites and waypoints in memory?&quot;,function()
+            c.config:Reset(); c.applyConfig()
+        end)
+    end)
+    local row2=k:Row(storage)
+    k:Button(row2,&quot;Export&quot;,function()
+        local raw=c.config:Encode(false)
+        if raw then c.edit(&quot;Export configuration&quot;,raw,function() end,true) end
+    end)
+    k:Button(row2,&quot;Import&quot;,function()
+        c.edit(&quot;Import JSON&quot;,&quot;&quot;,function(raw)
+            local ok,err=c.config:Decode(raw)
+            if ok then c.applyConfig() else c.notify:Show(err or &quot;Invalid configuration&quot;,&quot;warning&quot;) end
+        end)
+    end)
+    local emergency=k:Section(&quot;Emergency&quot;)
+    k:Button(k:Row(emergency),&quot;Stop all modules&quot;,function()
+        c.confirm(&quot;Stop all modules&quot;,&quot;Stop monitors and restore local camera state?&quot;,function() c.stopAll() end)
+    end)
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX46"><Properties><string name="Name">Shop</string><ProtectedString name="Source">--!nonstrict
+return function(k)
+    local c=k.c
+    k:Intro(&quot;Shop&quot;,&quot;Inspect inventory, merchant listings and available catalog data.&quot;)
+    local function items(key)
+        local out={}
+        for _,item in ipairs(c.state.data[key]) do
+            table.insert(out,item.name .. &quot;  ·  &quot; .. item.category .. &quot;  ·  &quot; ..
+                (key==&quot;inventory&quot; and (&quot;Qty &quot; .. tostring(item.quantity or &quot;—&quot;)) or (&quot;Price &quot; .. tostring(item.price or &quot;—&quot;))) ..
+                (item.available~=nil and (item.available and &quot;  ·  Available&quot; or &quot;  ·  Unavailable&quot;) or &quot;&quot;) ..
+                (item.description~=&quot;&quot; and (&quot;  ·  &quot; .. item.description) or &quot;&quot;))
+            if #out&gt;=50 then break end
+        end
+        return out
+    end
+    local inv=k:Section(&quot;Inventory&quot;)
+    k:ListRecords(inv,function() return items(&quot;inventory&quot;) end,&quot;No authorized inventory data available.&quot;)
+    local cat=k:Section(&quot;Merchant catalog&quot;)
+    k:Bind(cat,function()
+        local m=c.state.data.merchant
+        return m and (m.name .. (m.active and &quot;  ·  Active&quot; or &quot;  ·  Inactive&quot;)) or &quot;Merchant status unavailable.&quot;
+    end)
+    k:ListRecords(cat,function() return items(&quot;catalog&quot;) end,&quot;No authorized catalog or merchant data available.&quot;)
+    k:Module(cat,&quot;ShopMonitor&quot;)
+    k:Toggle(cat,&quot;Price alerts&quot;,&quot;shopAlerts.price&quot;)
+    k:Toggle(cat,&quot;Availability alerts&quot;,&quot;shopAlerts.availability&quot;)
+    local purchase=k:Section(&quot;Official purchase&quot;)
+    local itemName=k.ui:Input(purchase,&quot;Exact catalog item name&quot;,&quot;&quot;,function() end)
+    k:Button(k:Row(purchase),&quot;Review purchase&quot;,function()
+        if not c.actions:Has(&quot;purchase&quot;) then c.notify:Show(&quot;Official purchase unavailable&quot;,&quot;warning&quot;); return end
+        local name=itemName.Text
+        local found
+        for _,item in ipairs(c.state.data.catalog) do if item.name==name and item.available==true and item.price and item.currency==&quot;Game&quot; then found=item; break end end
+        if not found then c.notify:Show(&quot;Available game-currency listing required&quot;,&quot;warning&quot;); return end
+        local price=found.price
+        c.confirm(&quot;Confirm purchase&quot;,&quot;Purchase &quot;..name..&quot; at the observed price of &quot;..price..&quot;? The game must verify the price.&quot;,function()
+            local valid=false
+            for _,item in ipairs(c.state.data.catalog) do
+                if item.name==name and item.available==true and item.price==price and item.currency==&quot;Game&quot; then valid=true; break end
+            end
+            if not valid then c.notify:Show(&quot;Listing changed; review again&quot;,&quot;warning&quot;); return end
+            local ok,err=c.actions:Run(&quot;purchase&quot;,{name=name,expectedPrice=price,expectedCurrency=&quot;Game&quot;},function(passed)
+                c.notify:Show(passed and &quot;Purchase completed&quot; or &quot;Purchase failed&quot;,passed and &quot;success&quot; or &quot;warning&quot;)
+            end)
+            if not ok then c.notify:Show(err,&quot;warning&quot;) end
+        end)
+    end)
+    k:Text(purchase,c.actions:Has(&quot;purchase&quot;) and &quot;Official purchase available.&quot; or &quot;Unsupported · Game-owned purchase action required.&quot;)
+    local buy=k:Section(&quot;Protected weather and charm auto buy&quot;)
+    local buyName=k.ui:Input(buy,&quot;Exact weather or charm name&quot;,&quot;&quot;,function() end)
+    local buyRow=k:Row(buy)
+    k:Button(buyRow,&quot;Add item&quot;,function()
+        c.manager:Stop(&quot;AutoBuy&quot;)
+        local list=c.config.data.buy.selected
+        if buyName.Text~=&quot;&quot; and #list&lt;4 and not table.find(list,buyName.Text) then table.insert(list,string.sub(buyName.Text,1,100)); c.refresh() end
+    end)
+    k:Button(buyRow,&quot;Remove item&quot;,function()
+        c.manager:Stop(&quot;AutoBuy&quot;)
+        local i=table.find(c.config.data.buy.selected,buyName.Text)
+        if i then table.remove(c.config.data.buy.selected,i); c.refresh() end
+    end)
+    k:Bind(buy,function() return &quot;Selected  ·  &quot;..(#c.config.data.buy.selected&gt;0 and table.concat(c.config.data.buy.selected,&quot;, &quot;) or &quot;None&quot;) end)
+    k:Text(buy,&quot;Session budget in game currency&quot;)
+    local budget=k.ui:Input(buy,&quot;Budget&quot;,tostring(c.config.data.buy.budget),function(v)
+        local n=tonumber(v)
+        if n and n&gt;=0 and n&lt;=1e9 then c.manager:Stop(&quot;AutoBuy&quot;); c.config:Set(&quot;buy.budget&quot;,n) end
+    end)
+    k:Bind(buy,function() return &quot;Auto buy  ·  &quot;..(c.manager.modules.AutoBuy.Enabled and &quot;Running&quot; or &quot;Stopped&quot;)..
+        &quot;  /  Spent &quot;..tostring(c.manager.modules.AutoBuy.spent or 0) end)
+    local buyControls=k:Row(buy)
+    k:Button(buyControls,&quot;Enable auto buy&quot;,function()
+        local cfg=c.config.data.buy
+        if not c.actions:Has(&quot;purchase&quot;) or #cfg.selected==0 or cfg.budget&lt;=0 then
+            c.notify:Show(&quot;Purchase provider, items and budget required&quot;,&quot;warning&quot;); return
+        end
+        c.confirm(&quot;Authorize auto buy&quot;,&quot;Buy each selected weather/charm item at most once this session: &quot;..
+            table.concat(cfg.selected,&quot;, &quot;)..&quot;. Maximum total game currency: &quot;..cfg.budget..&quot;.&quot;,function()
+            c.manager:Start(&quot;AutoBuy&quot;); c.refresh()
+        end)
+    end,true)
+    k:Button(buyControls,&quot;Stop auto buy&quot;,function() c.manager:Stop(&quot;AutoBuy&quot;); c.refresh() end)
+    for _,category in ipairs({&quot;Weather&quot;,&quot;Charm&quot;}) do
+        local panel=k:Section(category .. &quot; catalog&quot;)
+        k:ListRecords(panel,function()
+            local out={}
+            for _,item in ipairs(c.state.data.catalog) do
+                if string.find(string.lower(item.category),string.lower(category),1,true) then
+                    table.insert(out,item.name .. &quot;  ·  Price &quot; .. tostring(item.price or &quot;—&quot;) ..
+                        (item.available==true and &quot;  ·  Available&quot; or item.available==false and &quot;  ·  Unavailable&quot; or &quot;&quot;))
+                end
+            end
+            return out
+        end,&quot;No observed listings.&quot;)
+    end
+    local hist=k:Section(&quot;Inventory history&quot;)
+    k:ListRecords(hist,function()
+        local out={}
+        for _,e in ipairs(c.state.data.inventoryHistory) do table.insert(out,os.date(&quot;%H:%M:%S&quot;,e.time) .. &quot;  ·  &quot; .. e.count .. &quot; items observed&quot;) end
+        return out
+    end,&quot;No inventory changes recorded.&quot;)
+    k:Text(hist,&quot;Inventory observations are recorded locally. Purchases and sales require game-owned actions.&quot;)
+    local prices=k:Section(&quot;Price and availability history&quot;)
+    k:ListRecords(prices,function()
+        local out={}
+        for _,e in ipairs(c.state.data.priceHistory) do
+            table.insert(out,os.date(&quot;%H:%M:%S&quot;,e.time)..&quot; · &quot;..e.name..&quot; / &quot;..tostring(e.price or &quot;—&quot;)..
+                (e.available==true and &quot; / Available&quot; or e.available==false and &quot; / Unavailable&quot; or &quot;&quot;))
+        end
+        return out
+    end,&quot;No listing changes recorded.&quot;)
+    local sell=k:Section(&quot;Protected auto sell&quot;)
+    k:Text(sell,c.actions:Has(&quot;sell&quot;) and &quot;Official sale action available.&quot; or &quot;Unsupported · Game-owned sale action required.&quot;)
+    local selected=k.ui:Input(sell,&quot;Exact item name&quot;,&quot;&quot;,function() end)
+    local buttons=k:Row(sell)
+    k:Button(buttons,&quot;Add item&quot;,function()
+        c.manager:Stop(&quot;AutoSell&quot;)
+        local name=string.sub(selected.Text,1,100)
+        if name~=&quot;&quot; and #c.config.data.sell.selected&lt;8 and not table.find(c.config.data.sell.selected,name) then
+            table.insert(c.config.data.sell.selected,name); c.refresh()
+        end
+    end)
+    k:Button(buttons,&quot;Remove item&quot;,function()
+        c.manager:Stop(&quot;AutoSell&quot;)
+        local i=table.find(c.config.data.sell.selected,selected.Text)
+        if i then table.remove(c.config.data.sell.selected,i); c.refresh() end
+    end)
+    k:Bind(sell,function() return &quot;Selected  ·  &quot;..(#c.config.data.sell.selected&gt;0 and table.concat(c.config.data.sell.selected,&quot;, &quot;) or &quot;None&quot;) end)
+    if #c.state.data.rarityOrder&gt;0 then
+        k:Select(sell,&quot;Protect this rarity and above&quot;,c.state.data.rarityOrder,c.config.data.sell.protectRarity,function(v)
+            c.manager:Stop(&quot;AutoSell&quot;); c.config:Set(&quot;sell.protectRarity&quot;,v)
+        end)
+    else k:Text(sell,&quot;Official rarity order required before selling.&quot;) end
+    k:Bind(sell,function()
+        local plan=c.salePlanner.plan(c.state.data.inventory,c.config.data.sell.selected,c.config.data.favorites,c.config.data.sell.protectRarity,c.state.data.rarityOrder)
+        local out={}
+        for _,item in ipairs(plan) do table.insert(out,item.name..&quot; ×&quot;..item.quantity) end
+        return &quot;Eligible now  ·  &quot;..(#out&gt;0 and table.concat(out,&quot;, &quot;) or &quot;None&quot;)
+    end)
+    k:Bind(sell,function() return &quot;Auto sell  ·  &quot;..(c.manager.modules.AutoSell.Enabled and &quot;Running&quot; or &quot;Stopped&quot;) end)
+    local sellRow=k:Row(sell)
+    k:Button(sellRow,&quot;Enable auto sell&quot;,function()
+        if not c.actions:Has(&quot;sell&quot;) or #c.config.data.sell.selected==0 then c.notify:Show(&quot;Sale provider and selected items required&quot;,&quot;warning&quot;); return end
+        local cfg=c.config.data.sell
+        if not table.find(c.state.data.rarityOrder,cfg.protectRarity) then c.notify:Show(&quot;Select an official rarity threshold first&quot;,&quot;warning&quot;); return end
+        c.confirm(&quot;Authorize auto sell&quot;,&quot;For this session, automatically sell eligible quantities of &quot;..table.concat(cfg.selected,&quot;, &quot;)..
+            &quot;. Favorites and &quot;..cfg.protectRarity..&quot; or higher are protected. This can sell future inventory without another prompt.&quot;,function()
+            c.manager:Start(&quot;AutoSell&quot;); c.refresh()
+        end)
+    end,true)
+    k:Button(sellRow,&quot;Stop auto sell&quot;,function() c.manager:Stop(&quot;AutoSell&quot;); c.refresh() end)
+    local purchases=k:Section(&quot;Purchase history&quot;)
+    k:ListRecords(purchases,function()
+        local out={}
+        for _,e in ipairs(c.state.data.purchases) do
+            table.insert(out,os.date(&quot;%H:%M:%S&quot;,e.time)..&quot;  ·  &quot;..e.name..&quot;  /  &quot;..tostring(e.price or &quot;—&quot;))
+        end
+        return out
+    end,&quot;No purchases observed.&quot;)
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX47"><Properties><string name="Name">Teleport</string><ProtectedString name="Source">--!nonstrict
+return function(k)
+    local c=k.c
+    k:Intro(&quot;Teleport&quot;,&quot;Local coordinates and saved navigation waypoints.&quot;)
+    local s=k:Section(&quot;Current position&quot;)
+    local function position() return c.waypoints:Position() end
+    local history=c.state.data.locationHistory
+    k:Bind(s,function()
+        local p=position()
+        return p and string.format(&quot;X %.1f   Y %.1f   Z %.1f&quot;,p.X,p.Y,p.Z) or &quot;Character position unavailable&quot;
+    end)
+    local name=k.ui:Input(s,&quot;Waypoint name&quot;,&quot;&quot;,function() end)
+    local row=k:Row(s)
+    k:Button(row,&quot;Save position&quot;,function()
+        if not c.waypoints:Add(name.Text) then c.notify:Show(&quot;Position unavailable or waypoint limit reached&quot;,&quot;warning&quot;); return end
+        c.refresh()
+    end,true)
+    local list=k:Section(&quot;Saved waypoints&quot;)
+    for i,w in ipairs(c.config.data.waypoints) do
+        local row2=k:Row(list)
+        local label=k.ui:Label(row2,string.format(&quot;%s  ·  %.1f, %.1f, %.1f&quot;,w.name,w.x,w.y,w.z),12)
+        label.Size=UDim2.new(1,-150,1,0); label.TextTruncate=Enum.TextTruncate.AtEnd
+        k:Button(row2,&quot;Rename&quot;,function()
+            c.edit(&quot;Rename waypoint&quot;,w.name,function(v) if c.waypoints:Rename(i,v) then c.refresh() end end)
+        end)
+        k:Button(row2,&quot;Delete&quot;,function()
+            c.confirm(&quot;Delete waypoint&quot;,&quot;Remove &quot; .. w.name .. &quot;?&quot;,function() c.waypoints:Delete(i); c.refresh() end)
+        end)
+        k:Button(row2,&quot;Go&quot;,function() c.runOfficial(&quot;teleport&quot;,{name=w.name,x=w.x,y=w.y,z=w.z},&quot;Teleport to &quot;..w.name) end)
+    end
+    if #c.config.data.waypoints==0 then k:Text(list,&quot;No saved waypoints.&quot;) end
+    k:Text(list,c.actions:Has(&quot;teleport&quot;) and &quot;Official teleport available.&quot; or &quot;Teleport action · Unsupported. Waypoints provide navigation only.&quot;)
+    local browser=k:Section(&quot;Location browser&quot;)
+    for _,loc in ipairs(c.state.data.locations) do
+        local row3=k:Row(browser)
+        k.ui:Label(row3,loc.name,13).Size=UDim2.fromOffset(135,36)
+        k:Button(row3,&quot;Save waypoint&quot;,function()
+            if #c.config.data.waypoints&gt;=200 then c.notify:Show(&quot;Waypoint limit reached&quot;,&quot;warning&quot;); return end
+            table.insert(c.config.data.waypoints,{name=loc.name,x=loc.x,y=loc.y,z=loc.z}); c.refresh()
+        end)
+    end
+    if #c.state.data.locations==0 then k:Text(browser,&quot;No authorized locations available.&quot;) end
+    local h=k:Section(&quot;Location history&quot;)
+    k:ListRecords(h,function() return history end,&quot;No positions saved in this view.&quot;)
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX48"><Properties><string name="Name">Visual</string><ProtectedString name="Source">--!nonstrict
+return function(k)
+    local c=k.c
+    k:Intro(&quot;Visual&quot;,&quot;Local camera controls and performance measurements.&quot;)
+    local cam=k:Section(&quot;Camera&quot;)
+    k:Module(cam,&quot;CameraController&quot;)
+    k:Text(cam,&quot;Freecam controls  ·  WASD to move, Q/E vertically, hold right mouse to look.&quot;)
+    k:Slider(cam,&quot;Movement speed&quot;,&quot;camera.speed&quot;,1,100,1)
+    k:Slider(cam,&quot;Sensitivity&quot;,&quot;camera.sensitivity&quot;,0.05,2,0.05)
+    k:Slider(cam,&quot;Field of view&quot;,&quot;camera.fov&quot;,40,110,1)
+    k:Button(k:Row(cam),&quot;Reset camera&quot;,function()
+        c.manager:Stop(&quot;CameraController&quot;)
+        c.config:Set(&quot;camera.fov&quot;,70); c.config:Set(&quot;camera.speed&quot;,24); c.config:Set(&quot;camera.sensitivity&quot;,0.2)
+        c.refresh()
+    end)
+    local perf=k:Section(&quot;Performance&quot;)
+    k:Module(perf,&quot;PerformanceMonitor&quot;)
+    k:Bind(perf,function()
+        local sample=c.manager.modules.PerformanceMonitor.sample
+        return sample and string.format(&quot;FPS  %.1f   ·   Frame time  %.2f ms   ·   Memory  %s MB&quot;,sample.fps,sample.frameMs,sample.memory and string.format(&quot;%.1f&quot;,sample.memory) or &quot;—&quot;) or &quot;No sample available.&quot;
+    end)
+    local ui=k:Section(&quot;Interface appearance&quot;)
+    k:Slider(ui,&quot;UI scale&quot;,&quot;ui.scale&quot;,0.65,1.4,0.05)
+    k:Toggle(ui,&quot;Animations&quot;,&quot;ui.animations&quot;)
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX49"><Properties><string name="Name">Webhook</string><ProtectedString name="Source">--!nonstrict
+return function(k)
+    local c=k.c
+    k:Intro(&quot;Webhook&quot;,&quot;Opt in to delivery of short, non-personal status messages.&quot;)
+    local s=k:Section(&quot;Endpoint&quot;)
+    local cfg=c.config.data.webhook
+    k:Text(s,cfg.url~=&quot;&quot; and &quot;Endpoint saved  ·  https://••••••&quot; or &quot;No endpoint configured.&quot;)
+    local box=k.ui:Input(s,&quot;HTTPS webhook URL&quot;,&quot;&quot;,function() end)
+    box.TextTransparency=0
+    local row=k:Row(s)
+    k:Button(row,&quot;Save endpoint&quot;,function()
+        local url=box.Text
+        if not string.match(url,&quot;^https://[%w%.%-]+[:%d]*/[^%s]+$&quot;) then c.notify:Show(&quot;Enter a valid HTTPS URL&quot;,&quot;warning&quot;); return end
+        c.config:Set(&quot;webhook.url&quot;,url); box.Text=&quot;&quot;; c.refresh()
+    end,true)
+    k:Button(row,&quot;Clear&quot;,function() c.config:Set(&quot;webhook.enabled&quot;,false); c.config:Set(&quot;webhook.url&quot;,&quot;&quot;); c.manager:Stop(&quot;WebhookManager&quot;); c.refresh() end)
+    k.ui:Toggle(s,&quot;Enable webhook delivery&quot;,c.config.data.webhook.enabled,c.setWebhook)
+    k:Text(s,&quot;HTTP capability  ·  &quot; .. c.runtime.capabilities.HTTP)
+    k:Button(k:Row(s),&quot;Send test&quot;,function()
+        local ok,msg=c.manager.modules.WebhookManager:Test()
+        c.notify:Show(msg,ok and &quot;success&quot; or &quot;warning&quot;)
+    end)
+    local types=k:Section(&quot;Notification categories&quot;)
+    for key,title in pairs({session=&quot;Session started / ended&quot;,event=&quot;Event detected&quot;,activity=&quot;Activity update&quot;,error=&quot;Error&quot;,warning=&quot;Runtime warning&quot;,config=&quot;Configuration updated&quot;}) do
+        k:Toggle(types,title,&quot;webhook.categories.&quot; .. key)
+    end
+    k:Text(types,&quot;Messages contain status only. Endpoint credentials are excluded from logs and configuration exports.&quot;)
+end
+</ProtectedString></Properties></Item></Item><Item class="ModuleScript" referent="RBX51"><Properties><string name="Name">Sidebar</string><ProtectedString name="Source">--!nonstrict
+local Sidebar={}
+Sidebar.pages={&quot;Dashboard&quot;,&quot;Fishing&quot;,&quot;Fish Filter&quot;,&quot;Events&quot;,&quot;Teleport&quot;,&quot;Shop&quot;,&quot;Visual&quot;,&quot;Webhook&quot;,&quot;Settings&quot;}
+local symbols={&quot;◈&quot;,&quot;≈&quot;,&quot;◇&quot;,&quot;✦&quot;,&quot;⌖&quot;,&quot;▤&quot;,&quot;◉&quot;,&quot;↗&quot;,&quot;⚙&quot;}
+function Sidebar.build(ui,parent,collapsed,current,navigate,toggle)
+    local width=collapsed and 60 or 172
+    local side=ui:New(&quot;Frame&quot;,{BackgroundColor3=ui.t.sidebar,Size=UDim2.new(0,width,1,0)},parent)
+    ui:Pad(side,8); ui:List(side,false,5)
+    local brand=ui:Button(side,collapsed and &quot;A&quot; or &quot;AZVA  /  FISH IT&quot;,toggle,true)
+    brand.Size=UDim2.new(1,0,0,42)
+    if not collapsed then
+        ui:Label(side,&quot;UTILITY  ·  v1.1.0&quot;,10,ui.t.muted,true)
+    end
+    for i,page in ipairs(Sidebar.pages) do
+        local button=ui:Button(side,symbols[i] .. (collapsed and &quot;&quot; or &quot;   &quot; .. ui:Translate(page)),function() navigate(page) end,page==current)
+        if collapsed then ui:Tooltip(button,page) end
+        button.Size=UDim2.new(1,0,0,35)
+    end
+    local b=ui:Button(side,collapsed and &quot;»&quot; or &quot;«   Collapse&quot;,toggle)
+    b.Size=UDim2.new(1,0,0,30)
+    return side
+end
+return Sidebar
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX52"><Properties><string name="Name">Theme</string><ProtectedString name="Source">--!nonstrict
+local Theme = {}
+local function c(hex) return Color3.fromHex(hex) end
+function Theme.get(name)
+    return {
+        bg=c(&quot;09090F&quot;), sidebar=c(&quot;10101A&quot;), card=c(&quot;171724&quot;), primary=c(name==&quot;Blue&quot; and &quot;4F8CFF&quot; or &quot;8B5CF6&quot;),
+        secondary=c(&quot;A78BFA&quot;), accent=c(&quot;C084FC&quot;), text=c(&quot;F5F3FF&quot;), muted=c(&quot;9693A8&quot;),
+        success=c(&quot;22C55E&quot;), warning=c(&quot;F59E0B&quot;), error=c(&quot;EF4444&quot;), border=c(&quot;29263A&quot;),
+    }
+end
+return Theme
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX53"><Properties><string name="Name">Topbar</string><ProtectedString name="Source">--!nonstrict
+local Top={}
+function Top.build(ui,parent,page,actions,narrow)
+    local bar=ui:New(&quot;Frame&quot;,{BackgroundColor3=ui.t.sidebar,Size=UDim2.new(1,0,0,48)},parent)
+    ui:Pad(bar,6)
+    local title=ui:Label(bar,page,16,nil,true); title.Position=UDim2.fromOffset(8,0); title.Size=UDim2.new(0.45,0,0,23)
+    local status=ui:Label(bar,&quot;●  LOCAL SESSION&quot;,9,ui.t.success,true)
+    status.Position=UDim2.fromOffset(8,22); status.Size=UDim2.new(0.45,0,0,16)
+    local right=ui:New(&quot;Frame&quot;,{BackgroundTransparency=1,AnchorPoint=Vector2.new(1,0.5),Position=UDim2.new(1,0,0.5,0),Size=UDim2.fromOffset(narrow and 140 or 220,32)},bar)
+    ui:List(right,true,5)
+    for _,item in ipairs({{narrow and &quot;⌕&quot; or &quot;Search&quot;,actions.search,narrow and 30 or 65},{&quot;●&quot;,actions.notifications,30},{&quot;–&quot;,actions.minimize,30},{&quot;×&quot;,actions.close,30}}) do
+        local b=ui:Button(right,item[1],item[2]); b.Size=UDim2.fromOffset(item[3],30)
+    end
+    return bar
+end
+return Top
+</ProtectedString></Properties></Item></Item><Item class="Folder" referent="RBX66"><Properties><string name="Name">tests</string></Properties><Item class="ModuleScript" referent="RBX55"><Properties><string name="Name">ActionTests</string><ProtectedString name="Source">--!nonstrict
+return function(load)
+    local bus=load(&quot;core/EventBus&quot;).new()
+    local log=load(&quot;core/Logger&quot;).new(bus)
+    local actions=load(&quot;services/ActionService&quot;).new(bus,log)
+    local provider=Instance.new(&quot;BindableFunction&quot;)
+    local parent=Instance.new(&quot;Folder&quot;)
+    provider.Parent=parent
+    assert(not actions:Has(&quot;sell&quot;))
+    assert(not actions:Register({unknown=provider}))
+    assert(actions:Register({sell=provider}))
+    assert(actions:Has(&quot;sell&quot;))
+    assert(not actions:Run(&quot;teleport&quot;,{}))
+    assert(actions:Register({}))
+    assert(not actions:Has(&quot;sell&quot;))
+    actions:Destroy(); assert(not actions:Register({sell=provider}))
+    parent:Destroy(); bus:Destroy()
+    return true
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX56"><Properties><string name="Name">AutomationTests</string><ProtectedString name="Source">--!nonstrict
+return function(load)
+    local bus=load(&quot;core/EventBus&quot;).new()
+    local scope=load(&quot;core/CleanupManager&quot;)
+    local base=load(&quot;core/ModuleBase&quot;)
+    local calls={}
+    local c={
+        bus=bus, salePlanner=load(&quot;services/SalePlanner&quot;),
+        config={data={
+            favorites={&quot;Protected&quot;},
+            sell={selected={&quot;Cheap&quot;,&quot;Protected&quot;,&quot;Rare&quot;},protectRarity=&quot;Rare&quot;},
+            buy={selected={&quot;Rain&quot;,&quot;Charm&quot;,&quot;Expensive&quot;},budget=25},
+            automation={spawnTotem=false,claimChest=true,lochNess=false,totemInterval=300}
+        }},
+        state={data={
+            rarityOrder={&quot;Common&quot;,&quot;Rare&quot;},
+            inventory={{name=&quot;Cheap&quot;,rarity=&quot;Common&quot;,quantity=3},{name=&quot;Protected&quot;,rarity=&quot;Common&quot;,quantity=4},{name=&quot;Rare&quot;,rarity=&quot;Rare&quot;,quantity=2}},
+            catalog={{name=&quot;Rain&quot;,category=&quot;Weather&quot;,currency=&quot;Game&quot;,price=10,available=true},
+                {name=&quot;Charm&quot;,category=&quot;Charm&quot;,currency=&quot;Game&quot;,price=12,available=true},
+                {name=&quot;Expensive&quot;,category=&quot;Weather&quot;,currency=&quot;Game&quot;,price=50,available=true}}
+        }},
+        notify={Show=function() end},
+        actions={busy={},Has=function() return true end}
+    }
+    function c.actions:Run(name,payload,done)
+        table.insert(calls,{name=name,payload=payload})
+        if done then done(true) end
+        return true
+    end
+    c.manager={Stop=function() end}
+    local function start(id)
+        local m=load(&quot;modules/&quot;..id)(base)
+        m:Init(c); m.Enabled=true; m.Scope=scope.new(); m:Start()
+        return m
+    end
+    local function stop(m) m.Enabled=false; m:Stop(); m.Scope:Clean() end
+    local sell=start(&quot;AutoSell&quot;)
+    bus:Emit(&quot;state&quot;,&quot;inventory&quot;)
+    assert(#calls==1 and calls[1].name==&quot;sell&quot; and #calls[1].payload.items==1)
+    assert(calls[1].payload.items[1].name==&quot;Cheap&quot;)
+    bus:Emit(&quot;state&quot;,&quot;inventory&quot;); assert(#calls==1)
+    stop(sell)
+    local buy=start(&quot;AutoBuy&quot;)
+    bus:Emit(&quot;state&quot;,&quot;catalog&quot;)
+    assert(#calls==3 and buy.spent==22)
+    bus:Emit(&quot;state&quot;,&quot;catalog&quot;); assert(#calls==3)
+    stop(buy)
+    local automation=start(&quot;GameAutomation&quot;)
+    bus:Emit(&quot;event&quot;,{active=true,category=&quot;pirateChest&quot;,name=&quot;Chest&quot;})
+    assert(#calls==4 and calls[4].name==&quot;claimPirateChest&quot;)
+    stop(automation)
+    bus:Emit(&quot;event&quot;,{active=true,category=&quot;pirateChest&quot;,name=&quot;Chest&quot;})
+    assert(#calls==4)
+    bus:Destroy()
+    return true
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX57"><Properties><string name="Name">ConfigTests</string><ProtectedString name="Source">--!nonstrict
+return function(load)
+    local bus=load(&quot;core/EventBus&quot;).new()
+    local http=game:GetService(&quot;HttpService&quot;)
+    local config=load(&quot;services/ConfigService&quot;).new(http,load(&quot;data/DefaultConfig&quot;),bus)
+    assert(not config:Decode(&quot;{broken&quot;))
+    assert(config:Decode('{&quot;version&quot;:&quot;0.9.0&quot;,&quot;ui&quot;:{&quot;scale&quot;:999}}'))
+    assert(config.data.version==&quot;1.1.0&quot; and config.data.ui.scale==1.4)
+    assert(not config:Decode('{&quot;version&quot;:&quot;99&quot;}'))
+    local raw=config:Encode(false)
+    assert(raw and config:Decode(raw))
+    config:Reset(); assert(config.data.ui.scale==1)
+    bus:Destroy()
+    return true
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX58"><Properties><string name="Name">CoreTests</string><ProtectedString name="Source">--!nonstrict
+return function(load)
+    local bus=load(&quot;core/EventBus&quot;).new()
+    local seen=0
+    local off=bus:On(&quot;test&quot;,function(v) seen+=v end)
+    bus:Emit(&quot;test&quot;,2); assert(seen==2)
+    off(); bus:Emit(&quot;test&quot;,5); assert(seen==2)
+    local scope=load(&quot;core/CleanupManager&quot;).new()
+    local cleaned=0
+    scope:Add(function() cleaned+=1 end)
+    scope:Clean(); scope:Clean(); assert(cleaned==1)
+    local logger=load(&quot;core/Logger&quot;).new(bus)
+    logger:Write(&quot;ERROR&quot;,&quot;Test&quot;,&quot;Expected test error&quot;); assert(logger.errors==1)
+    bus:Destroy()
+    return true
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX59"><Properties><string name="Name">ModuleTests</string><ProtectedString name="Source">--!nonstrict
+return function(load)
+    local bus=load(&quot;core/EventBus&quot;).new()
+    local logger=load(&quot;core/Logger&quot;).new(bus)
+    local manager=load(&quot;core/ModuleManager&quot;).new(load(&quot;core/CleanupManager&quot;),logger)
+    local m=load(&quot;core/ModuleBase&quot;).new(&quot;Test&quot;)
+    local count=0
+    function m:Start() self.Scope:Add(function() count+=1 end) end
+    manager:Register(m,{})
+    assert(manager:Start(&quot;Test&quot;)); assert(not manager:Start(&quot;Test&quot;))
+    assert(manager:Count()==1)
+    manager:StopAll(); assert(not m.Enabled and count==1)
+    assert(manager:Start(&quot;Test&quot;)); manager:Destroy(); assert(count==2)
+    bus:Destroy()
+    return true
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX60"><Properties><string name="Name">RunTests</string><ProtectedString name="Source">--!nonstrict
+-- Run as a ModuleScript in Studio with the same loader as main.lua.
+return function(load)
+    local results={}
+    for _,name in ipairs({&quot;CoreTests&quot;,&quot;ModuleTests&quot;,&quot;ConfigTests&quot;,&quot;ServiceTests&quot;,&quot;ValidationTests&quot;,&quot;StorageTests&quot;,&quot;SaleTests&quot;,&quot;ActionTests&quot;,&quot;AutomationTests&quot;}) do
+        local ok,err=pcall(function() assert(load(&quot;tests/&quot;..name)(load)) end)
+        table.insert(results,{name=name,passed=ok,error=not ok and tostring(err) or nil})
+    end
+    return results
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX61"><Properties><string name="Name">SaleTests</string><ProtectedString name="Source">--!nonstrict
+return function(load)
+    local p=load(&quot;services/SalePlanner&quot;)
+    local order={&quot;Common&quot;,&quot;Rare&quot;,&quot;Epic&quot;}
+    local inventory={
+        {name=&quot;A&quot;,rarity=&quot;Common&quot;,quantity=3},
+        {name=&quot;B&quot;,rarity=&quot;Rare&quot;,quantity=2},
+        {name=&quot;C&quot;,rarity=&quot;Common&quot;,quantity=5},
+        {name=&quot;D&quot;,rarity=&quot;Unknown&quot;,quantity=1},
+        {name=&quot;E&quot;,rarity=&quot;Common&quot;,quantity=2},
+        {name=&quot;e&quot;,rarity=&quot;Common&quot;,quantity=2},
+    }
+    local selected={&quot;A&quot;,&quot;B&quot;,&quot;C&quot;,&quot;D&quot;,&quot;E&quot;}
+    local plan=p.plan(inventory,selected,{&quot;C&quot;},&quot;Rare&quot;,order)
+    assert(#plan==1 and plan[1].name==&quot;A&quot; and plan[1].quantity==3)
+    assert(#p.plan(inventory,selected,{},&quot;Rare&quot;,{})==0)
+    assert(#p.plan(inventory,selected,{},&quot;Missing&quot;,order)==0)
+    return true
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX62"><Properties><string name="Name">ServiceTests</string><ProtectedString name="Source">--!nonstrict
+return function(load)
+    local bus=load(&quot;core/EventBus&quot;).new()
+    local state=load(&quot;core/StateManager&quot;).new(bus)
+    local log=load(&quot;core/Logger&quot;).new(bus)
+    local data=load(&quot;services/DataService&quot;).new(state,bus,log)
+    assert(not data:Observe(&quot;catch&quot;,{}))
+    assert(data:Observe(&quot;catch&quot;,{name=&quot;Test fish&quot;,rarity=&quot;Rare&quot;,size=12}))
+    assert(data.catchCount==1 and #state.data.catches==1)
+    assert(data:Observe(&quot;event&quot;,{name=&quot;Test event&quot;,active=true}))
+    assert(data:Observe(&quot;event&quot;,{name=&quot;Test event&quot;,active=true}))
+    assert(data.eventCount==1)
+    assert(data:Observe(&quot;event&quot;,{name=&quot;Test event&quot;,active=false}))
+    assert(data.eventCount==1 and #state.data.events==2 and not state.data.activeEvents[&quot;Test event&quot;])
+    assert(data:Observe(&quot;catalog&quot;,{{name=&quot;Item&quot;,available=false,price=5}}))
+    assert(state.data.catalog[1].available==false)
+    local config=load(&quot;services/ConfigService&quot;).new({},load(&quot;data/DefaultConfig&quot;),bus)
+    local lib=load(&quot;services/LibraryService&quot;).new(config)
+    assert(lib:AddFavorite(&quot;Test fish&quot;))
+    assert(not lib:AddFavorite(&quot;test fish&quot;))
+    config.data.filter.favoritesOnly=true
+    assert(lib:Matches(state.data.catches[1]))
+    assert(lib:RemoveFavorite(&quot;Test fish&quot;))
+    assert(not lib:Matches(state.data.catches[1]))
+    bus:Destroy()
+    return true
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX63"><Properties><string name="Name">StorageTests</string><ProtectedString name="Source">--!nonstrict
+return function(load)
+    local bus=load(&quot;core/EventBus&quot;).new()
+    local logger=load(&quot;core/Logger&quot;).new(bus)
+    local http=game:GetService(&quot;HttpService&quot;)
+    local config=load(&quot;services/ConfigService&quot;).new(http,load(&quot;data/DefaultConfig&quot;),bus)
+    local file=nil
+    local runtime={capabilities={File=&quot;Available&quot;},read=function() return file end,write=function(_,raw) file=raw end}
+    local storage=load(&quot;services/StorageService&quot;).new(runtime,config,logger)
+    config:Set(&quot;ui.scale&quot;,1.2)
+    config:Set(&quot;webhook.url&quot;,&quot;https://example.com/hook&quot;)
+    local exported=assert(config:Encode(false))
+    local public=http:JSONDecode(exported)
+    assert(public.webhook.url==&quot;&quot; and public.webhook.enabled==false)
+    assert(storage:Save())
+    config:Reset()
+    assert(storage:Load())
+    assert(config.data.ui.scale==1.2 and config.data.webhook.url==&quot;https://example.com/hook&quot;)
+    file=&quot;{broken&quot;
+    assert(not storage:Load())
+    assert(config.data.ui.scale==1.2)
+    bus:Destroy()
+    return true
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX64"><Properties><string name="Name">UITests</string><ProtectedString name="Source">--!nonstrict
+return function(app)
+    for _,page in ipairs({&quot;Dashboard&quot;,&quot;Fishing&quot;,&quot;Fish Filter&quot;,&quot;Events&quot;,&quot;Teleport&quot;,&quot;Shop&quot;,&quot;Visual&quot;,&quot;Webhook&quot;,&quot;Settings&quot;}) do
+        assert(app:Navigate(page),&quot;Navigation rejected: &quot;..page)
+        local gui=game:GetService(&quot;Players&quot;).LocalPlayer.PlayerGui:FindFirstChild(&quot;AZVA_Fish_It&quot;)
+        assert(gui and gui:FindFirstChild(&quot;Window&quot;),&quot;Window missing: &quot;..page)
+        assert(app:GetDiagnostics().pageRendered,&quot;Page failed: &quot;..page)
+    end
+    assert(not app:Navigate(&quot;Unknown&quot;))
+    app:SetVisible(false); app:SetVisible(true)
+    app:Navigate(&quot;Dashboard&quot;)
+    return true
+end
+</ProtectedString></Properties></Item><Item class="ModuleScript" referent="RBX65"><Properties><string name="Name">ValidationTests</string><ProtectedString name="Source">--!nonstrict
+return function(load)
+    local bus=load(&quot;core/EventBus&quot;).new()
+    local config=load(&quot;services/ConfigService&quot;).new({},load(&quot;data/DefaultConfig&quot;),bus)
+    local result=config:Validate({version=&quot;0.9.0&quot;,ui={scale=999,defaultPage=&quot;Missing&quot;},keybinds={toggleUI=&quot;InvalidKey&quot;},webhook={url=&quot;http://invalid&quot;,enabled=true}})
+    assert(result.version==&quot;1.1.0&quot; and result.ui.scale==1.4)
+    assert(result.ui.defaultPage==&quot;Dashboard&quot; and result.keybinds.toggleUI==&quot;RightShift&quot;)
+    assert(result.webhook.url==&quot;&quot; and not result.webhook.enabled)
+    assert(not config:Validate({version=&quot;99&quot;}))
+    local old=config:Validate({version=&quot;1.0.0&quot;,favorites={&quot;Example&quot;}})
+    assert(old.version==&quot;1.1.0&quot; and old.favorites[1]==&quot;Example&quot; and old.buy.budget==0)
+    bus:Destroy()
+    return true
+end
+</ProtectedString></Properties></Item></Item></Item><Item class="LocalScript" referent="RBX72"><Properties><string name="Name">TestRunner</string><ProtectedString name="Source">--!nonstrict
+local root=script.Parent
+local function loadModule(id)
+    local node=root.src
+    for part in string.gmatch(id,&quot;[^/]+&quot;) do node=node:WaitForChild(part) end
+    return require(node)
+end
+for _,result in ipairs(loadModule(&quot;tests/RunTests&quot;)(loadModule)) do
+    print(&quot;AZVA_TEST&quot;,result.name,result.passed and &quot;PASS&quot; or &quot;FAIL&quot;,result.error or &quot;&quot;)
+    assert(result.passed,result.name..&quot; failed&quot;)
+end
+local app=loadModule(&quot;core/Bootstrap&quot;).start(loadModule)
+assert(app:Observe(&quot;catch&quot;,{name=&quot;Test fish&quot;,rarity=&quot;Rare&quot;,size=12}))
+assert(app:Observe(&quot;event&quot;,{name=&quot;Test event&quot;,active=true}))
+assert(not app:Observe(&quot;invalid&quot;,{}))
+assert(loadModule(&quot;tests/UITests&quot;)(app))
+app:StopAll()
+assert(app:GetDiagnostics().activeModules==0)
+app:Destroy()
+print(&quot;AZVA_TEST&quot;,&quot;Observation and StopAll&quot;,&quot;PASS&quot;)
+</ProtectedString><bool name="Disabled">false</bool></Properties></Item></Item></Item></roblox>
