@@ -1,0 +1,21 @@
+{
+  "version": "1.1.0",
+  "theme": "Purple",
+  "language": "en",
+  "ui": {"scale": 1, "sidebarCollapsed": false, "animations": true, "compact": false, "transparency": 0.03, "notificationPosition": "BottomRight", "defaultPage": "Dashboard", "startup": true},
+  "keybinds": {"toggleUI": "RightShift", "emergencyClose": "End", "dashboard": "F4", "stopAll": "F8"},
+  "notifications": {"enabled": true, "eventAlerts": true, "errorAlerts": true, "sound": false, "webhookAlerts": false, "cooldown": 30},
+  "performance": {"updateInterval": 2, "monitorInterval": 5, "debug": false},
+  "modules": {"fishingMonitor": false, "eventMonitor": true, "performanceMonitor": true, "shopMonitor": true},
+  "fishing": {"preset": "Default", "timeout": 60, "notify": true, "autoStop": false},
+  "events": {"pirateChest": true, "lochNess": true, "totem": true, "weather": true, "special": true},
+  "reminders": {"enabled": true, "seconds": 30},
+  "automation": {"spawnTotem": false, "claimChest": false, "lochNess": false, "totemInterval": 300},
+  "sell": {"selected": [], "protectRarity": "Rare"},
+  "buy": {"selected": [], "budget": 0},
+  "shopAlerts": {"price": true, "availability": true},
+  "filter": {"name": "", "rarity": "", "mutation": "", "minSize": 0, "collection": "", "favoritesOnly": false},
+  "camera": {"speed": 24, "sensitivity": 0.2, "fov": 70},
+  "webhook": {"enabled": false, "url": "", "categories": {"session": false, "event": true, "activity": false, "error": true, "warning": false, "config": false}},
+  "favorites": [], "waypoints": []
+}
