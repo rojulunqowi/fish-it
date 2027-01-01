@@ -1,0 +1,27 @@
+--!nonstrict
+return function(load)
+    local bus=load("core/EventBus").new()
+    local state=load("core/StateManager").new(bus)
+    local log=load("core/Logger").new(bus)
+    local data=load("services/DataService").new(state,bus,log)
+    assert(not data:Observe("catch",{}))
+    assert(data:Observe("catch",{name="Test fish",rarity="Rare",size=12}))
+    assert(data.catchCount==1 and #state.data.catches==1)
+    assert(data:Observe("event",{name="Test event",active=true}))
+    assert(data:Observe("event",{name="Test event",active=true}))
+    assert(data.eventCount==1)
+    assert(data:Observe("event",{name="Test event",active=false}))
+    assert(data.eventCount==1 and #state.data.events==2 and not state.data.activeEvents["Test event"])
+    assert(data:Observe("catalog",{{name="Item",available=false,price=5}}))
+    assert(state.data.catalog[1].available==false)
+    local config=load("services/ConfigService").new({},load("data/DefaultConfig"),bus)
+    local lib=load("services/LibraryService").new(config)
+    assert(lib:AddFavorite("Test fish"))
+    assert(not lib:AddFavorite("test fish"))
+    config.data.filter.favoritesOnly=true
+    assert(lib:Matches(state.data.catches[1]))
+    assert(lib:RemoveFavorite("Test fish"))
+    assert(not lib:Matches(state.data.catches[1]))
+    bus:Destroy()
+    return true
+end
